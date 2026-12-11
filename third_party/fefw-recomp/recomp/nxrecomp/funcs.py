@@ -11,6 +11,8 @@ Boundary evidence, per function (column `src`):
     B  target of a BL somewhere in the module
     R  code address stored in data (R_AARCH64_RELATIVE addend into .text)
     T  target of an unconditional B that leaves the function it is in (tail call)
+A `b` right after `adr x30, #8` counts as a BL (B, never T): x30 then holds the address after the `b`, exactly what a BL
+would leave there. Hand-written code caves in exefs patches call their helpers that way (the Xenoblade 3 Unburger mod).
 The list is the union of E and S, plus B/R/T targets that no E/S function starts at. The end of a function is the
 E or S end when there is one (they must agree, checked), else the next start. All offsets are module-relative
 (address minus the image base; main is loaded at 0x7100000000 on the console). A static ELF may have no FDEs at all.
@@ -28,6 +30,14 @@ from .image import Image
 
 def sext(v, n):
     return v - (1 << n) if v & (1 << (n - 1)) else v
+
+
+ADR_X30_NEXT = 0x1000005e                             # adr x30, #8
+
+
+def is_adr_x30_call(words, i):
+    """words[i] is an unconditional `b` and words[i - 1] is `adr x30, #8`: together they are a BL to the b's target."""
+    return i > 0 and (words[i] & 0xfc000000) == 0x14000000 and words[i - 1] == ADR_X30_NEXT
 
 
 def analyse(img):
@@ -48,7 +58,7 @@ def analyse(img):
                 names[v].append(name)
     bl, rel, tail = set(), set(), set()
     for i, w in enumerate(words):
-        if (w & 0xfc000000) == 0x94000000:
+        if (w & 0xfc000000) == 0x94000000 or is_adr_x30_call(words, i):
             t = ts + 4 * i + sext(w & 0x3ffffff, 26) * 4
             if ts <= t < te:
                 bl.add(t)
@@ -68,7 +78,7 @@ def analyse(img):
         return None
     # tail calls: unconditional B whose target is outside the exact function holding the branch
     for i, w in enumerate(words):
-        if (w & 0xfc000000) == 0x14000000:
+        if (w & 0xfc000000) == 0x14000000 and not is_adr_x30_call(words, i):
             pc = ts + 4 * i
             t = pc + sext(w & 0x3ffffff, 26) * 4
             f = containing(pc)
@@ -102,8 +112,9 @@ def analyse(img):
         rows.append({'start': s, 'end': end, 'src': src, 'end_from': how, 'names': names.get(s, [])})
 
     # code that no function covers (no FDE, no sized symbol, never the target of a BL): hand-written SDK stubs. Each run of
-    # code between two functions is cut after every ret / br / unconditional b and becomes a function of its own (src G)
-    # unless it is only padding (zero words and nops). The NSO header (up to the end of the MOD0 record) is data.
+    # code between two functions is cut after every ret / br / unconditional b (not a b that is a call, is_adr_x30_call) and
+    # becomes a function of its own (src G) unless it is only padding (zero words and nops). The NSO header (up to the end of
+    # the MOD0 record) is data.
     hdr_end = (img.u32(4) + 0x1c) if nso else 0
     gap_rows = []
     prev_end = ts
@@ -114,9 +125,10 @@ def analyse(img):
         while a < hi:
             b = a
             while b < hi:
-                w = words[(b - ts) // 4]
+                k = (b - ts) // 4
+                w = words[k]
                 b += 4
-                if (w & 0xfffffc1f) in (0xd65f0000, 0xd61f0000) or (w & 0xfc000000) == 0x14000000:
+                if (w & 0xfffffc1f) in (0xd65f0000, 0xd61f0000) or ((w & 0xfc000000) == 0x14000000 and not is_adr_x30_call(words, k)):
                     break
             seg = [words[(x - ts) // 4] for x in range(a, b, 4)]
             while seg and seg[0] in (0, 0xd503201f):

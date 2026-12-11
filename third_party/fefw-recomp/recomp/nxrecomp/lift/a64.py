@@ -15,6 +15,8 @@ is mapped at its real address, so guest pointers are host pointers.
 """
 import struct
 
+from ..funcs import ADR_X30_NEXT
+
 def bits(w, hi, lo):
     return (w >> lo) & ((1 << (hi - lo + 1)) - 1)
 
@@ -192,7 +194,9 @@ class Fn:
     def branch(self, w, pc):
         if bits(w, 30, 26) == 5:
             target = pc + sext(bits(w, 25, 0), 26) * 4
-            if bits(w, 31, 31):
+            # BL, or a B right after `adr x30, #8` in the same function: x30 already holds pc + 4, so the pair is a call
+            # that returns to the next instruction (funcs.is_adr_x30_call; code caves in exefs patches use it)
+            if bits(w, 31, 31) or (pc - 4 >= self.entry and self.env.word(pc - 4) == ADR_X30_NEXT):
                 return 'c->x[30] = 0x%xULL; %s' % (pc + 4, self.env.call(target))
             return self.jump(target)
         if bits(w, 31, 24) == 0x54:
