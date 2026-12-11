@@ -1808,109 +1808,170 @@ struct TexResolved {
 // Render-thread lock-free snapshots of the active TexturePool and SamplerPool:
 // Synced incrementally via changes[] only when pool->version_atomic changes (0 times during 99.9% of a frame),
 // eliminating ~10,000 std::shared_lock acquisitions, 80-byte SamplerInfo copies, and sampler_for() map lookups per frame.
+// Up to 4 pools of each kind are kept: XC3 switches pool about twice a frame, and one slot recopied every entry each time.
 struct TpoolSnap {
-    Ref<TexturePool> pool;
-    uint64_t version = ~0ull;
     struct Entry {
         Ref<Texture> tex;
         TextureViewInfo view;
         bool has_view = false;
         bool used = false;
     };
-    std::vector<Entry> entries;
-    void clear() { pool = Ref<TexturePool>(); version = ~0ull; entries.clear(); }
-    void sync(TexturePool* tp) {
-        if (!tp) return;
-        const uint64_t v = tp->version_atomic.load(std::memory_order_acquire);
-        if (pool.get() == tp && version == v) return;
-        std::shared_lock<std::shared_mutex> lk(tp->lock);
-        const uint64_t nv = tp->version;
-        const size_t n = tp->entries.size();
-        const bool partial = (pool.get() == tp && entries.size() == n && version <= nv && (nv - version) <= tp->changes.size());
-        if (partial) {
-            const size_t delta = static_cast<size_t>(nv - version);
-            const size_t start = tp->changes.size() - delta;
-            for (size_t i = start; i < tp->changes.size(); ++i) {
-                const uint32_t id = tp->changes[i];
-                if (id < n) {
-                    const TexturePool::Entry& src = tp->entries[id];
-                    entries[id].tex = Ref<Texture>::share(src.tex.get());
-                    entries[id].view = src.view;
-                    entries[id].has_view = src.has_view;
-                    entries[id].used = src.used;
+    struct Slot {
+        Ref<TexturePool> pool;
+        uint64_t version = ~0ull;
+        uint64_t lru = 0;
+        std::vector<Entry> entries;
+        void clear() { pool = Ref<TexturePool>(); version = ~0ull; lru = 0; entries.clear(); }
+        void sync_one(TexturePool* tp) {
+            const uint64_t v = tp->version_atomic.load(std::memory_order_acquire);
+            if (pool.get() == tp && version == v) return;
+            std::shared_lock<std::shared_mutex> lk(tp->lock);
+            const uint64_t nv = tp->version;
+            const size_t n = tp->entries.size();
+            const bool partial = (pool.get() == tp && entries.size() == n && version <= nv && (nv - version) <= tp->changes.size());
+            if (partial) {
+                const size_t delta = static_cast<size_t>(nv - version);
+                const size_t start = tp->changes.size() - delta;
+                for (size_t i = start; i < tp->changes.size(); ++i) {
+                    const uint32_t id = tp->changes[i];
+                    if (id < n) {
+                        const TexturePool::Entry& src = tp->entries[id];
+                        entries[id].tex = Ref<Texture>::share(src.tex.get());
+                        entries[id].view = src.view;
+                        entries[id].has_view = src.has_view;
+                        entries[id].used = src.used;
+                    }
+                }
+            } else {
+                pool = Ref<TexturePool>::share(tp);
+                entries.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const TexturePool::Entry& src = tp->entries[i];
+                    entries[i].tex = Ref<Texture>::share(src.tex.get());
+                    entries[i].view = src.view;
+                    entries[i].has_view = src.has_view;
+                    entries[i].used = src.used;
                 }
             }
-        } else {
-            pool = Ref<TexturePool>::share(tp);
-            entries.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-                const TexturePool::Entry& src = tp->entries[i];
-                entries[i].tex = Ref<Texture>::share(src.tex.get());
-                entries[i].view = src.view;
-                entries[i].has_view = src.has_view;
-                entries[i].used = src.used;
-            }
+            version = nv;
         }
-        version = nv;
+    };
+    static constexpr int kSlots = 4;
+    Slot slots[kSlots];
+    int cur = 0;
+    uint64_t tick = 0;
+    TexturePool* active_pool() const { return slots[cur].pool.get(); }
+    const std::vector<Entry>& active_entries() const { return slots[cur].entries; }
+    void clear() { for (auto& s : slots) s.clear(); cur = 0; tick = 0; }
+    void sync(TexturePool* tp) {
+        if (!tp) return;
+        if (slots[cur].pool.get() == tp) {
+            slots[cur].lru = ++tick;
+            slots[cur].sync_one(tp);
+            return;
+        }
+        int victim = 0;
+        for (int i = 0; i < kSlots; ++i) {
+            if (slots[i].pool.get() == tp) {
+                cur = i;
+                slots[cur].lru = ++tick;
+                slots[cur].sync_one(tp);
+                return;
+            }
+            if (slots[i].lru < slots[victim].lru) victim = i;
+        }
+        cur = victim;
+        slots[cur].lru = ++tick;
+        slots[cur].sync_one(tp);
     }
 };
 struct SpoolSnap {
-    Ref<SamplerPool> pool;
-    uint64_t version = ~0ull;
-    int aniso = -1;
-    float bias = 1e9f;
     struct Entry {
         SamplerInfo smp;
         VkSampler vk = VK_NULL_HANDLE;
         bool used = false;
     };
-    std::vector<Entry> entries;
-    void clear() { pool = Ref<SamplerPool>(); version = ~0ull; entries.clear(); }
-    void sync(SamplerPool* sp) {
-        if (!sp) return;
-        const uint64_t v = sp->version_atomic.load(std::memory_order_acquire);
-        const int a = nxrt::gfx::tuning().anisotropy.load(std::memory_order_relaxed);
-        const float b = nxrt::gfx::tuning().lod_bias.load(std::memory_order_relaxed);
-        if (pool.get() == sp && version == v && aniso == a && bias == b) return;
-        if (pool.get() == sp && version == v) {
-            for (Entry& e : entries) e.vk = VK_NULL_HANDLE;
-            aniso = a;
-            bias = b;
-            return;
-        }
-        std::shared_lock<std::shared_mutex> lk(sp->lock);
-        const uint64_t nv = sp->version;
-        const size_t n = sp->entries.size();
-        const bool partial = (pool.get() == sp && entries.size() == n && version <= nv && (nv - version) <= sp->changes.size());
-        if (partial) {
-            const size_t delta = static_cast<size_t>(nv - version);
-            const size_t start = sp->changes.size() - delta;
-            for (size_t i = start; i < sp->changes.size(); ++i) {
-                const uint32_t id = sp->changes[i];
-                if (id < n) {
-                    entries[id].smp = sp->entries[id];
-                    entries[id].used = sp->used[id] != 0;
-                    entries[id].vk = VK_NULL_HANDLE;
+    struct Slot {
+        Ref<SamplerPool> pool;
+        uint64_t version = ~0ull;
+        uint64_t lru = 0;
+        int aniso = -1;
+        float bias = 1e9f;
+        std::vector<Entry> entries;
+        void clear() { pool = Ref<SamplerPool>(); version = ~0ull; lru = 0; entries.clear(); }
+        void sync_one(SamplerPool* sp) {
+            const uint64_t v = sp->version_atomic.load(std::memory_order_acquire);
+            const int a = nxrt::gfx::tuning().anisotropy.load(std::memory_order_relaxed);
+            const float b = nxrt::gfx::tuning().lod_bias.load(std::memory_order_relaxed);
+            if (pool.get() == sp && version == v && aniso == a && bias == b) return;
+            if (pool.get() == sp && version == v) {
+                for (Entry& e : entries) e.vk = VK_NULL_HANDLE;
+                aniso = a;
+                bias = b;
+                return;
+            }
+            std::shared_lock<std::shared_mutex> lk(sp->lock);
+            const uint64_t nv = sp->version;
+            const size_t n = sp->entries.size();
+            const bool partial = (pool.get() == sp && entries.size() == n && version <= nv && (nv - version) <= sp->changes.size());
+            if (partial) {
+                const size_t delta = static_cast<size_t>(nv - version);
+                const size_t start = sp->changes.size() - delta;
+                for (size_t i = start; i < sp->changes.size(); ++i) {
+                    const uint32_t id = sp->changes[i];
+                    if (id < n) {
+                        entries[id].smp = sp->entries[id];
+                        entries[id].used = sp->used[id] != 0;
+                        entries[id].vk = VK_NULL_HANDLE;
+                    }
+                }
+                if (aniso != a || bias != b) {
+                    for (Entry& e : entries) e.vk = VK_NULL_HANDLE;
+                }
+            } else {
+                pool = Ref<SamplerPool>::share(sp);
+                entries.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    entries[i].smp = sp->entries[i];
+                    entries[i].used = sp->used[i] != 0;
+                    entries[i].vk = VK_NULL_HANDLE;
                 }
             }
-            if (aniso != a || bias != b) {
-                for (Entry& e : entries) e.vk = VK_NULL_HANDLE;
-            }
-        } else {
-            pool = Ref<SamplerPool>::share(sp);
-            entries.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-                entries[i].smp = sp->entries[i];
-                entries[i].used = sp->used[i] != 0;
-                entries[i].vk = VK_NULL_HANDLE;
-            }
+            version = nv;
+            aniso = a;
+            bias = b;
         }
-        version = nv;
-        aniso = a;
-        bias = b;
+    };
+    static constexpr int kSlots = 4;
+    Slot slots[kSlots];
+    int cur = 0;
+    uint64_t tick = 0;
+    SamplerPool* active_pool() const { return slots[cur].pool.get(); }
+    const std::vector<Entry>& active_entries() const { return slots[cur].entries; }
+    void clear() { for (auto& s : slots) s.clear(); cur = 0; tick = 0; }
+    void sync(SamplerPool* sp) {
+        if (!sp) return;
+        if (slots[cur].pool.get() == sp) {
+            slots[cur].lru = ++tick;
+            slots[cur].sync_one(sp);
+            return;
+        }
+        int victim = 0;
+        for (int i = 0; i < kSlots; ++i) {
+            if (slots[i].pool.get() == sp) {
+                cur = i;
+                slots[cur].lru = ++tick;
+                slots[cur].sync_one(sp);
+                return;
+            }
+            if (slots[i].lru < slots[victim].lru) victim = i;
+        }
+        cur = victim;
+        slots[cur].lru = ++tick;
+        slots[cur].sync_one(sp);
     }
     VkSampler get_vk(uint32_t sid) {
-        Entry& e = entries[sid];
+        Entry& e = slots[cur].entries[sid];
         if (!e.vk) e.vk = sampler_for(e.smp);
         return e.vk;
     }
@@ -2046,9 +2107,10 @@ TexResolved resolve_texture_raw(const BindingDesc& d) {
     }
     const uint32_t tid = handle_texture_id(handle), sid = handle_sampler_id(handle);
     if (S.tpool) {
-        if (g_tpool_snap.pool.get() != S.tpool.get()) g_tpool_snap.sync(S.tpool.get());
-        if (tid < g_tpool_snap.entries.size()) {
-            const TpoolSnap::Entry& e = g_tpool_snap.entries[tid];
+        if (g_tpool_snap.active_pool() != S.tpool.get()) g_tpool_snap.sync(S.tpool.get());
+        const auto& te = g_tpool_snap.active_entries();
+        if (tid < te.size()) {
+            const TpoolSnap::Entry& e = te[tid];
             if (e.used && e.tex) {
                 r.tex = e.tex.get();
                 r.view = e.view;
@@ -2057,9 +2119,10 @@ TexResolved resolve_texture_raw(const BindingDesc& d) {
         }
     }
     if (S.spool) {
-        if (g_spool_snap.pool.get() != S.spool.get()) g_spool_snap.sync(S.spool.get());
-        if (sid < g_spool_snap.entries.size() && g_spool_snap.entries[sid].used) {
-            r.smp_ptr = &g_spool_snap.entries[sid].smp;
+        if (g_spool_snap.active_pool() != S.spool.get()) g_spool_snap.sync(S.spool.get());
+        const auto& se = g_spool_snap.active_entries();
+        if (sid < se.size() && se[sid].used) {
+            r.smp_ptr = &se[sid].smp;
             r.vk_sampler = g_spool_snap.get_vk(sid);
             r.has_sampler = true;
         }
@@ -2113,9 +2176,10 @@ TexResolved resolve_image_raw(const BindingDesc& d) {
     }
     const uint32_t tid = handle_texture_id(handle);
     if (S.tpool) {
-        if (g_tpool_snap.pool.get() != S.tpool.get()) g_tpool_snap.sync(S.tpool.get());
-        if (tid < g_tpool_snap.entries.size()) {
-            const TpoolSnap::Entry& e = g_tpool_snap.entries[tid];
+        if (g_tpool_snap.active_pool() != S.tpool.get()) g_tpool_snap.sync(S.tpool.get());
+        const auto& te = g_tpool_snap.active_entries();
+        if (tid < te.size()) {
+            const TpoolSnap::Entry& e = te[tid];
             if (e.used && e.tex) {
                 r.tex = e.tex.get();
                 r.view = e.view;
