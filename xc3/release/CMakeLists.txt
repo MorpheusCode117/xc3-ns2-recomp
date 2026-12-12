@@ -88,6 +88,12 @@ target_link_libraries(xc3_rt PRIVATE
 target_link_options(xc3_rt PRIVATE /HIGHENTROPYVA:NO /DEBUG "/PDB:${CMAKE_CURRENT_BINARY_DIR}/xc3_rt.pdb" "/MAP:${CMAKE_CURRENT_BINARY_DIR}/xc3_rt.map")
 # A local diagnostic build (not shipped): keep a PDB so a freeze dump's xc3_rt.dll+0x... frames can be named with llvm-pdbutil.
 # A freeze report alone says which host function a stuck thread is in, which is otherwise guesswork.
+option(XC3_BUILD_TESTS "Build the XC3 header-only unit tests (xc3/tests)" OFF)
+if(XC3_BUILD_TESTS)
+    enable_testing()
+    add_executable(xc3_face_map_tests "${XC3_ROOT}/xc3/tests/test_face_map.cpp")
+    add_test(NAME xc3_face_map COMMAND xc3_face_map_tests)
+endif()
 option(NXRT_DLL_SYMBOLS "Link xc3_rt.dll with a PDB for the crash dump's offsets" OFF)
 if(NXRT_DLL_SYMBOLS)
     target_link_options(xc3_rt PRIVATE /DEBUG "/PDB:${CMAKE_CURRENT_BINARY_DIR}/xc3_rt.pdb")

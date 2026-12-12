@@ -30,6 +30,25 @@ Default controls (`controls.ini`, `[bindings.all]`):
 | Move | `WASD` / arrow keys | left stick |
 | Camera | `IJKL` | right stick |
 
+### Pad face buttons
+
+A pad reports its face buttons by position (south, east, west, north). The game is a Switch game: its prompts and the
+battle arts diamond are the Switch ones (A right, B bottom, X top, Y left). `xc3/src/xc3_face_map.h` decides which
+Switch button each position presses:
+
+| pad / setting (`controls.ini`) | south | east | west | north |
+|---|---|---|---|---|
+| Xbox / PlayStation, `[prompts] confirm = south` (default) | A | B | Y | X |
+| Xbox / PlayStation, `[prompts] confirm = east`, or `[prompts] style = switch` | B | A | Y | X |
+| Switch Pro / Joy-Con (any setting) | B | A | Y | X |
+| Xbox / PlayStation, legacy `[pad] label_abxy = 1` (any style or confirm) | A | B | X | Y |
+
+The game's battle state is not read yet (issue #40): the `confirm = south` swap also holds in battle and QTEs, where
+the bottom button presses the diamond's right (A) slot and the right button its bottom (B) slot. Use `confirm = east`
+with `label_abxy = 0` for a fully positional diamond. The left and top buttons follow the diamond in every row except `label_abxy = 1`,
+which the F1 Controller choice clears. Changes apply at once; a button held while the setting changes keeps its
+Switch button until it is released.
+
 ## Keys you are most likely to touch
 
 | setting | where | meaning |

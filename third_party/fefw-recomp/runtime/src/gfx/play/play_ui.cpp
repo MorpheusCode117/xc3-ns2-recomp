@@ -1536,8 +1536,8 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
             default:                       ps_idx = 0; break;
         }
         if (card_choice("prompt_style", "手柄类型 / 按键提示", "Controller / Prompts",
-                        "只需选择你正在使用的手柄（或保持自动识别）。微软/索尼手柄在菜单与大地图自动采用 A/× 确定、B/○ 取消，进入战斗后自动切换为与手柄位置对齐的菱形战技盘与 QTE 提示；选「键盘鼠标」则每个按键提示直接显示你在控制设置里绑定的键（如 E、空格、鼠标左键），改键后立即跟随。切换立即生效。",
-                        "Pick your controller (or leave on Auto). Xbox/PlayStation use A/Cross to confirm and B/Circle to cancel outside battle, and automatically align battle arts diamond & QTE prompts in combat. Keyboard & Mouse shows the key you bound for each button instead of a pad glyph, and follows a rebind at once.",
+                        "只需选择你正在使用的手柄（或保持自动识别）。微软/索尼手柄的下方与右侧两键按下方「确认键」设置映射；Switch 手柄（或选择「任天堂 Switch」）始终保持主机原生布局。切换立即生效。",
+                        "Pick your controller (or leave on Auto). On Xbox/PlayStation pads the bottom and right buttons follow the Confirm button setting below; a Switch pad, or the Nintendo Switch choice, keeps the console's own layout. Applies at once.",
                         &ps_idx, kPromptZh, kPromptEn, 5, false, true)) {
             static const PromptStyle kMap[] = {PromptStyle::Auto, PromptStyle::Switch, PromptStyle::Xbox, PromptStyle::PlayStation,
                                                PromptStyle::Keyboard};
@@ -1548,15 +1548,16 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
             cur.pad.label_abxy = false;
             host.apply(cur);
         }
-        // Issue #146: which button confirms on a pad that is not a Switch pad. The pad mapping and the glyphs both follow this, so the
-        // icon on screen always names the button that works. Hidden for the Switch style, where the diamond is the console's own.
+        // Issue #146: which button confirms on a pad that is not a Switch pad. Hidden for the Switch style, where the diamond is the
+        // console's own. XC3 (issue #40): the game's battle state is not read, so the South choice swaps the bottom and right buttons in
+        // battle and QTEs too (xc3/src/xc3_face_map.h); the text says so instead of promising a positional diamond.
         if (p.edit.prompts.style != PromptStyle::Switch && p.edit.prompts.style != PromptStyle::Keyboard) {
             static const char* const kConfirmZh[] = {"南侧确认 (A / ✕)", "东侧确认 (B / ○)"};
             static const char* const kConfirmEn[] = {"South confirms (A / Cross)", "East confirms (B / Circle)"};
             int cf_idx = (p.edit.prompts.confirm == ConfirmButton::East) ? 1 : 0;
             if (card_choice("prompt_confirm", "确认键", "Confirm button",
-                            "非 Switch 手柄在菜单与野外用哪个键确认：南侧是 Xbox A / PlayStation ✕（默认，与之前所有版本一致），东侧是 Xbox B / PlayStation ○（日式习惯）。手柄映射和屏幕上的按键图标会一起改，选完立即生效；战斗里的战技盘与 QTE 始终按菱形位置排列，不受此项影响。",
-                            "On a pad that is not a Switch pad, which button confirms in menus and the field: South is the Xbox A / PlayStation Cross (the default, as every build before), East is the Xbox B / PlayStation Circle (the Japanese convention). The pad mapping and the on-screen icons change together and take effect at once; the battle arts diamond and QTE stay positional either way.",
+                            "非 Switch 手柄在菜单与野外用哪个键确认：南侧是 Xbox A / PlayStation ✕（默认，与之前所有版本一致），东侧是 Xbox B / PlayStation ○（日式习惯）。选完立即生效。目前还无法识别游戏是否处于战斗中，所以选南侧时，战斗与 QTE 中下方和右侧两键同样互换：下方键触发战技盘右侧（A）的位置，右侧键触发下方（B）的位置。想让战技盘与 QTE 完全按位置对应，请选东侧。Switch 手柄从不互换。",
+                            "On a pad that is not a Switch pad, which button confirms in menus and the field: South is the Xbox A / PlayStation Cross (the default, as every build before), East is the Xbox B / PlayStation Circle (the Japanese convention). Takes effect at once. The game's battle state is not detected yet, so South also swaps the bottom and right buttons in battle and QTEs: the bottom button presses the diamond's right (A) slot and the right button its bottom (B) slot. Pick East for a fully positional arts diamond and QTE. Switch pads keep their original layout.",
                             &cf_idx, kConfirmZh, kConfirmEn, 2, false, true)) {
                 p.edit.prompts.confirm = (cf_idx == 1) ? ConfirmButton::East : ConfirmButton::South;
                 Settings cur = host.settings();
