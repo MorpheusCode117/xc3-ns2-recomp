@@ -1,5 +1,18 @@
 # Release notes
 
+## 0.0.3
+
+- **More of the game's shaders are found at Set up.** The shader extractor reads the game's groups through exact tables, Firehawk archives and zstd records: 28,797 blocks instead of 20,428 (18,111 programs), and the two auto-exposure shaders now translate. Fewer parts of a scene are missing and fewer pipelines are built while you play. **Run Set up again** after updating.
+- **Missing shaders are translated while you play** (`[nvn] live_translate`): a draw whose shader was not in the cache no longer waits for the next launch.
+- **Particles and cutscenes** (#26, #44, #17): a SPIR-V switch fall-through in the particle simulation shaders is worked around, stream-out is more stable, and the pipeline keys and large GPU allocations behind the cutscene stutter are fixed.
+- **No more frozen picture when DLSS cannot take the render size** (#47). When the game's dynamic resolution goes below the smallest size DLSS accepts, the frame is drawn by the built-in upscaler instead of staying stale.
+- **Button prompts** (#48): `[prompts] style = playstation` or `xbox` (F1 > Controller) now changes the icons in the game, live. `auto` and `switch` leave them alone. The confirm/cancel swap of #40 is not part of this.
+- **Frame generation**: the HUD-less colour capture is on by default (#25), there is a Frame Generation selector in F1 > Graphics, and the depth polarity and exposure flags now reach FSR and DLSS.
+- **Controls**: the 3D navigation picker is opened by holding ZL+R3 and its chords are remappable in F1, so the camera reset no longer opens it (#10).
+- **AMD**: unaligned vertex streams are realigned, the destination-alpha blend of RGBX targets and the multiple-render-target clear match the console.
+- **Frame rate** (#2, #28): draws whose pipeline is not ready are skipped only on recent or main targets (`[nvn] pipe_skip`), the translation wait lock is gone when `live_translate` is off, and the texture and sampler pool snapshots keep four pools instead of one (about 6 % less render-thread time in the busy scenes of our tests).
+- **Set up**: the language written in `nxrt.ini` is kept (#1), the output of a failing step reaches `setup.log` (#21), and a missing DLC pack says whether it is optional and where its files go (#43).
+- **Mods** (#1): the Xenoblade 3 Unburger re-translation boots without hand-editing its IPS, because the recompiler now lifts `adr x30, #8; b helper` as a call.
 ## 0.0.2
 
 - **Red particles and explosion effects are back** (#4, #11). The particle systems stream their state out of a geometry shader;
