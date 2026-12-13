@@ -30,6 +30,20 @@ Default controls (`controls.ini`, `[bindings.all]`):
 | Move | `WASD` / arrow keys | left stick |
 | Camera | `IJKL` | right stick |
 
+### Pad face buttons
+
+A pad reports its face buttons by position (south, east, west, north). The game is a Switch game: its prompts and the battle arts
+diamond are the Switch ones (A right, B bottom, X top, Y left). `[prompts] confirm` (F1 > Controls > Confirm button) picks the
+layout for an Xbox or PlayStation style, and the icons follow it:
+
+| `confirm` | menus and the field | battle |
+|---|---|---|
+| `south` (default) | the Switch letters: all four buttons are swapped (Xbox A presses the Switch A), the bottom button confirms | the positions: nothing is swapped, the arts diamond keeps its places |
+| `east` | the positions: nothing is swapped, the right button confirms | the positions |
+
+The battle is found from the game's textures: its HUD loads a set of textures (the arts diamond, the gauges...) and frees them when it
+ends. `xc3_prompts_live.h` (`kBattleTex`) lists 24 of them by size and hash; 6 alive mean a battle, 1 or none the field. The log says
+`xc3.prompts: battle on` and `battle off`. The Switch style (and a Switch pad on `auto`) is the console's own layout and never swaps.
 ## Keys you are most likely to touch
 
 | setting | where | meaning |
