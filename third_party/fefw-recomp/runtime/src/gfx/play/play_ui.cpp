@@ -1555,8 +1555,8 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
             static const char* const kConfirmEn[] = {"South confirms (A / Cross)", "East confirms (B / Circle)"};
             int cf_idx = (p.edit.prompts.confirm == ConfirmButton::East) ? 1 : 0;
             if (card_choice("prompt_confirm", "确认键", "Confirm button",
-                            "非 Switch 手柄在菜单与野外用哪个键确认：南侧是 Xbox A / PlayStation ✕（默认，与之前所有版本一致），东侧是 Xbox B / PlayStation ○（日式习惯）。手柄映射和屏幕上的按键图标会一起改，选完立即生效；战斗里的战技盘与 QTE 始终按菱形位置排列，不受此项影响。",
-                            "On a pad that is not a Switch pad, which button confirms in menus and the field: South is the Xbox A / PlayStation Cross (the default, as every build before), East is the Xbox B / PlayStation Circle (the Japanese convention). The pad mapping and the on-screen icons change together and take effect at once; the battle arts diamond and QTE stay positional either way.",
+                            "非 Switch 手柄在菜单与野外用哪个键确认：南侧是 Xbox A / PlayStation ✕（默认，与之前所有版本一致），东侧是 Xbox B / PlayStation ○（日式习惯）。手柄映射和屏幕上的按键图标会一起改，选完立即生效。选南侧：按 Switch 图标上的字母对应，四个按键全部对调，菜单和野外按显示的字母操作；战斗中（通过战斗界面的贴图判断）不再对调，战技盘保持原位。选东侧：始终不对调。",
+                            "On a pad that is not a Switch pad, which button confirms in menus and the field: South is the Xbox A / PlayStation Cross (the default, as every build before), East is the Xbox B / PlayStation Circle (the Japanese convention). The pad mapping and the on-screen icons change together and take effect at once. South follows the letters of the Switch icons: all four face buttons are swapped, so menus and the field read right. In a battle (found from the textures of its HUD) nothing is swapped, so the arts diamond keeps its places. East never swaps.",
                             &cf_idx, kConfirmZh, kConfirmEn, 2, false, true)) {
                 p.edit.prompts.confirm = (cf_idx == 1) ? ConfirmButton::East : ConfirmButton::South;
                 Settings cur = host.settings();

@@ -32,6 +32,44 @@ namespace xc3::prompts {
 namespace detail {
 
 inline std::atomic<bool> g_stop{false};   // set by xc3::prompts::shutdown(): the watcher thread leaves its loop
+inline std::atomic<bool> g_in_battle{false};   // the battle HUD's textures are loaded: the arts diamond is on screen
+
+// BC7 textures the game loads for a battle and frees after it (the arts diamond, gauges, chain attack...): found by their size and an FNV-1a hash
+// of their first 4096 bytes of tiled storage, like the atlases. Taken from three field and two battle snapshots of the live texture registry
+// in two zones: each is in both battles and in no field snapshot. Several of them carry no text, so the list works in any language; the
+// watcher counts how many are alive.
+struct BattleTex {
+    uint32_t w, h;
+    uint64_t hash;
+};
+constexpr BattleTex kBattleTex[] = {
+    {1000, 600, 0x4f5d4a62717e7819ull},
+    {544, 544, 0xa450e2ec472579daull},
+    {864, 432, 0x12f4dd6d486426d1ull},
+    {1536, 256, 0x2570cee4cd131361ull},
+    {720, 272, 0x5dd5daa16687d114ull},
+    {1280, 144, 0xde21a91380f43531ull},
+    {640, 360, 0x1ffa84b45a3a2355ull},
+    {1000, 200, 0xab9ba88399069f61ull},
+    {976, 232, 0x1363435d8e18ea2dull},
+    {472, 472, 0x79abf3f24658186aull},
+    {416, 328, 0x752152d4a6ef2a97ull},
+    {768, 160, 0x703830f7cea8e13dull},
+    {384, 384, 0x597bd7d8c99eb917ull},
+    {1360, 96, 0x06b2fb12766bc307ull},
+    {336, 336, 0x19ec7a602174663bull},
+    {1280, 88, 0xff52973566cf027bull},
+    {320, 320, 0x29a6b14c942adf89ull},
+    {296, 296, 0x7b813a8824b2c43aull},
+    {304, 304, 0x5a3b947e040ee8b3ull},
+    {1152, 128, 0x5278dc56d286e563ull},
+    {272, 272, 0x07b52bbd7d0f9271ull},
+    {528, 144, 0x52e6af28d2a75a61ull},
+    {504, 160, 0xbdb2689ed40b3b81ull},
+    {488, 144, 0xf683b86483f64062ull},
+};
+constexpr int kBattleOn = 6;    // this many alive: a battle
+constexpr int kBattleOff = 1;   // this few: the field again
 
 constexpr const char *kTag = "xc3.prompts";
 constexpr int kNvnFormatBptcUnorm = 0x4d;  // NVN_FORMAT_BPTC_UNORM (77)
@@ -337,6 +375,9 @@ inline Style resolve_style(const nxrt::play::LivePadConfig &pcfg) {
 // letters. The pad mapping in xc3_boot.cpp and the icons below read this one answer. A Switch pad keeps the console's diamond.
 inline bool confirm_swap(const nxrt::play::LivePadConfig &pcfg) {
     if (pcfg.prompt_confirm != 0) return false;
+    // The battle arts diamond is drawn by position, so in a battle nothing is swapped (the layout `confirm = east` gives); the menus and the
+    // field keep the Switch letters.
+    if (g_in_battle.load(std::memory_order_relaxed)) return false;
     if (pcfg.prompt_style == 0) return false;
     if (pcfg.prompt_style == 1 || pcfg.prompt_style == 2 || pcfg.prompt_style == 3) return true;
     return resolve_style(pcfg) != kStyleSwitch;
@@ -543,6 +584,19 @@ inline void start_watcher() {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             if (detail::g_stop.load(std::memory_order_relaxed)) break;
             ++tick;
+            if (tick % 2u == 0u) {
+                int alive = 0;
+                for (const detail::BattleTex &b : detail::kBattleTex) {
+                    if (!nxrt::gfx::texture_find_by_hash(detail::kNvnFormatBptcUnorm, b.w, b.h, b.hash, 4096).empty()) ++alive;
+                }
+                const bool was = detail::g_in_battle.load(std::memory_order_relaxed);
+                const bool now = was ? alive > detail::kBattleOff : alive >= detail::kBattleOn;
+                if (now != was) {
+                    detail::g_in_battle.store(now, std::memory_order_relaxed);
+                    NXLOG_I(detail::kTag, "battle %s (%d of %zu battle textures alive)", now ? "on" : "off", alive,
+                            sizeof detail::kBattleTex / sizeof detail::kBattleTex[0]);
+                }
+            }
             const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
             const detail::Style style = detail::resolve_style(pcfg);
             const bool label_abxy = detail::confirm_swap(pcfg);
