@@ -172,6 +172,10 @@ void mirror_span_written(uint64_t gpu_address, uint64_t size);
 // copied) when a page is hot, banned or cannot be tracked, or the range has no copy. *bytes (optional) receives the bytes copied.
 bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes);
 bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use);
+// The GPU copies bytes into the pool itself in the submission being recorded (a compute shadow's result, xc1de-ns2-recomp #13): until it completes
+// the pool's host bytes do not hold them, so no CPU snapshot of [mirror_cpu_snapshot] may stand in for them (gpu_wr; nvn_snap_rules.h).
+// Unlike note_gpu_write it leaves the copy's pages alone (the caller wrote the same bytes there or tracks them itself).
+void note_pool_gpu_copy(uint64_t gpu_address, uint64_t size);
 void mirror_begin_submit(Frame& f, bool on);
 void mirror_end_submit();   // [nvn] mirror_cpu_snapshot: no submission is recorded any more (snapshots need one)
 void mirror_destroy(PoolGpu* p);

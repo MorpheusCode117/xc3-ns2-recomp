@@ -30,6 +30,7 @@
 #include "nvn_bind_plan.h"
 #include "nvn_mirror_cap.h"
 #include "nvn_pool_policy.h"
+#include "nvn_snap_rules.h"
 
 namespace nxrt::nvn::be {
 
@@ -628,6 +629,7 @@ struct Mirror {
     std::unique_ptr<std::atomic<uint64_t>[]> gpu_new, cpu_read;
     std::vector<uint32_t> cpu_wr_at;    // present count when a CPU write to the page was last seen (0: never): dynamic data, snapshot it
     std::vector<uint64_t> gpu_wr;       // serial of the submission that last wrote the page on the GPU (0: never): CPU snapshots wait for it
+    std::vector<uint64_t> snap_ser;     // serial of the submission that served the page from a CPU snapshot (resolve_read; 0: never)
     uint64_t cap_id = 0;                // [nvn] mirror_capture: unique id (a game-thread capture names its mirror by pointer and id)
     // [nvn] mirror_gfx_subpage: render-thread index of live vertex buffer ranges (bucketed by 1 MiB) so graphics-stage
     // written SSBOs that overlap a VB (e.g. XC3 facial morph vertex buffers) write back their unaligned < 4 KiB head/tail
@@ -712,10 +714,14 @@ constexpr uint32_t kSnapRecent = 16;                   // presents: a page the C
 constexpr uint64_t kSnapBlock = 512ull << 10;          // 512 KiB blocks for dynamic VB/IB (matches kSnapMax so fits_blk is always true)
 constexpr uint64_t kSnapBlockUbo = 4ull << 10;         // 4 KiB page blocks for UBOs (NS1 vk_usnap-style minimal WC copy bandwidth)
 bool gpu_wr_done(const Mirror& m, uint64_t first, uint64_t last) {   // no page of [first, last] has a GPU write still in flight
-    const uint64_t done = completed_serial();
-    for (uint64_t p = first; p <= last; ++p)
-        if (m.gpu_wr[static_cast<size_t>(p)] > done) return false;
-    return true;
+    return snaprule::snapshot_servable(m.gpu_wr.data(), first, last, completed_serial());
+}
+bool bits_any(const std::atomic<uint64_t>* bm, uint64_t first, uint64_t last);
+bool snap_track_on() { return cpu_snapshot_on() && !mirror_capture_on(); }   // snapshots exist only without the capture (resolve_read)
+void snap_mark(Mirror& m, uint64_t first, uint64_t last) {   // pages served from a snapshot in this submission
+    if (m.snap_ser.empty()) return;
+    const uint64_t ser = current_serial();
+    for (uint64_t p = first; p <= last && p < m.npages; ++p) m.snap_ser[static_cast<size_t>(p)] = ser;
 }
 
 // [nvn] mirror_hot_used (default on): a page the CPU rewrites within kHotWindow presents of its copy, kHotHits times in a row, goes hot even
@@ -894,6 +900,7 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     m->hot_until.assign(static_cast<size_t>(m->npages), 0);
     m->pool_bytes = pg->size;
     m->gpu_wr.assign(static_cast<size_t>(m->npages), 0);
+    if (snap_track_on()) m->snap_ser.assign(static_cast<size_t>(m->npages), 0);
     m->cpu_wr_at.assign(static_cast<size_t>(m->npages), 0);
     m->gpu_new.reset(new std::atomic<uint64_t>[words]);
     m->cpu_read.reset(new std::atomic<uint64_t>[words]);
@@ -1963,7 +1970,17 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     bit_set_range(m->want, first, last);
     m->any_want = true;
     ++g_sub_host_binds;
-    if (cpu_snapshot_on() && g_cur_frame && size <= kSnapMax) {   // the CPU's bytes now, not when the GPU gets to the draw
+    // A uniform block is never served from a snapshot: it is read from the pool at GPU time. Shaders read past the declared block
+    // (the 64 B kBlockSlack of nvn_replay.cpp's build_set) into the next allocation, which the game may write after this recording; a
+    // record-time snapshot holds the old bytes there (Xenoblade Chronicles DE: Dunban's hair exploded in the Event Theater, xc1de-ns2-recomp #13).
+    if (cpu_snapshot_on() && g_cur_frame && size <= kSnapMax && use != kReadUniform) {   // the CPU's bytes now, not when the GPU gets to the draw
+        // Never a snapshot (made now or cached earlier in this submission) over pages a GPU write not yet complete wrote: the host
+        // bytes do not hold that write; the pool is read in GPU order (nvn_snap_rules.h). Pages newer in the copy (a compute result
+        // held there, gpu_new) are not in the host bytes either.
+        if (!gpu_wr_done(*m, first, last) || bits_any(m->gpu_new.get(), first, last)) {
+            g_st_snap_gpuwr++;
+            return out;
+        }
         const bool is_ubo = (use == kReadUniform);
         const uint64_t blk_sz = is_ubo ? kSnapBlockUbo : kSnapBlock;
         SnapMap& blk_map = is_ubo ? g_snap_ubo_blk : g_snap_blk;
@@ -2015,6 +2032,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
                     if (is_ubo) g_st_snap_ubo_blocks++;
                     else g_st_snap_blocks++;
                     bref = BufRef{u.buffer, u.offset, blen, true, true};
+                    snap_mark(*m, bf, bl);
                 }
             }
             const BufRef& stored = blk_map.put(bkey, bref);   // a failed block (GPU writes in flight, budget) is not tried again this submission
@@ -2033,6 +2051,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
         g_snap_used += size;
         g_st_snap_bind++;
         BufRef sb{u.buffer, u.offset, size, true, true};
+        snap_mark(*m, first, last);
         g_snap_cache.put(key, sb);
         return sb;
     }
@@ -2159,7 +2178,7 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
     g_wr_calls[use % 6]++;
     g_wr_pages[use % 6] += static_cast<int64_t>(last - first + 1);
     // word by word (page by page this was ~3.5 % of the render thread: draws note their storage buffers, MiBs each; notes/rt.md)
-    const bool stale = mem::ww::any_valid(m.ww, first, last - first + 1);
+    bool stale = mem::ww::any_valid(m.ww, first, last - first + 1);
     if (stale && !mirror_capture_on()) {
         // Pages repeatedly invalidated by GPU writes (e.g. per-frame skinning / dynamic storage outputs) cool off via the same
         // hot-page hold as CPU-written rings, instead of re-arming, barrier-flushing and copying hundreds of KiB every frame forever.
@@ -2191,6 +2210,8 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
     {
         const uint64_t ser = current_serial();
         for (uint64_t p = first; p <= last; ++p) m.gpu_wr[static_cast<size_t>(p)] = ser;
+        if (!m.snap_ser.empty() && snaprule::write_hits_snapshot(m.snap_ser.data(), first, last, ser))
+            stale = true;   // bindings resolved before this write name the snapshot; the next draw resolves them again
     }
     for (uint64_t p = first; p <= last;) {
         const uint64_t lo = p & 63, hi = std::min<uint64_t>(64, lo + (last + 1 - p));
@@ -2199,6 +2220,19 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
         p += hi - lo;
     }
     return stale;
+}
+
+void note_pool_gpu_copy(uint64_t gpu_address, uint64_t size) {
+    if (g_mirrors.empty() || !size) return;
+    const PoolHit hit = pool_lookup(gpu_address);
+    if (!hit.pool || !hit.pool->gpu || !hit.pool->gpu->mirror) return;
+    PoolGpu* pg = hit.pool->gpu;
+    Mirror& m = *pg->mirror;
+    const uint64_t off = gpu_address - reinterpret_cast<uint64_t>(pg->base);
+    if (off >= pg->size) return;
+    const uint64_t first = off / kPageBytes, last = std::min<uint64_t>((off + size - 1) / kPageBytes, m.npages - 1);
+    const uint64_t ser = current_serial();
+    for (uint64_t p = first; p <= last; ++p) m.gpu_wr[static_cast<size_t>(p)] = ser;
 }
 
 void mirror_end_submit() {
@@ -2505,15 +2539,18 @@ void copy_barrier_host(VkCommandBuffer cb) {                         // the copi
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-uint64_t record_copies(VkCommandBuffer cb, const std::vector<size_t>& idx) {
+uint64_t record_copies(VkCommandBuffer cb, const std::vector<size_t>& idx, bool stamp) {   // stamp: only the render thread's submission (out_flush / out_end_submit), not out_fetch's synchronous copy-back
     if (idx.empty()) return 0;
     copy_barrier_in(cb);
     uint64_t bytes = 0;
+    const uint64_t ser = current_serial();
     for (size_t i : idx) {
         const OutEntry& e = g_out[i];
         VkBufferCopy c = {e.moff, e.hoff, e.size};
         vkCmdCopyBuffer(cb, e.mbuf, e.hbuf, 1, &c);
         bytes += e.size;
+        if (e.m && stamp)   // the pool gets the result when this copy has run; CPU snapshots wait for it (resolve_read)
+            for (uint64_t p = e.first; p <= e.last && p < e.m->npages; ++p) e.m->gpu_wr[static_cast<size_t>(p)] = ser;
     }
     copy_barrier_host(cb);
     return bytes;
@@ -2712,7 +2749,7 @@ uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
             if (overlaps(e, lo, hi)) idx.push_back(i);
         }
         if (idx.empty()) return 0;
-        bytes = record_copies(cb, idx);
+        bytes = record_copies(cb, idx, true);
         for (size_t i : idx) {
             OutEntry& e = g_out[i];
             if (e.guarded) {                                // the CPU may still read old bytes until the copy has run: guarded until then;
@@ -2757,7 +2794,7 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial) {
                 eager.push_back(i);
             }
         }
-        const uint64_t bytes = record_copies(cb, eager);
+        const uint64_t bytes = record_copies(cb, eager, true);   // (gpu_wr of their pages: record_copies)
         g_ob_end.fetch_add(bytes, std::memory_order_relaxed);
         for (size_t i : eager) {
             OutEntry& e = g_out[i];
@@ -2826,7 +2863,7 @@ void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
             continue;
         }
         uint64_t bytes = 0;
-        if (!copy.empty()) device().submit_once([&](VkCommandBuffer cb) { bytes = record_copies(cb, copy); });
+        if (!copy.empty()) device().submit_once([&](VkCommandBuffer cb) { bytes = record_copies(cb, copy, false); });
         (by_fault ? g_ob_fault : g_ob_inval).fetch_add(bytes, std::memory_order_relaxed);
         (by_fault ? g_on_fault : g_on_inval).fetch_add(1, std::memory_order_relaxed);
         std::vector<size_t> gone;
