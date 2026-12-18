@@ -2874,6 +2874,11 @@ void compute_out_guard(uint64_t addr, uint64_t size, int why) {
     if (!size || !out_overlaps(addr, size)) return;
     end_pass();
     if (out_flush(F->cb, addr, size, why)) {
+        if (!mirror_capture_on()) {      // bindings made before the copy-back may name a CPU snapshot of the old bytes
+            g_dirty |= kVb | kDesc;
+            g_vb_dirty_mask = 0xFFFF;
+            g_mirror_stale = true;   // a draw's setup in progress: its end keeps the dirty bits (g_dirty is reset there)
+        }
         ++g_sh_flushes;
         gstamp("compute out");
     }
@@ -3200,6 +3205,7 @@ void shadows_after_dispatch() {
         if (!any) { memory_barrier(F->cb); any = true; }
         VkBufferCopy c = {0, u.host.offset, u.size};
         vkCmdCopyBuffer(F->cb, u.buf, u.host.buffer, 1, &c);
+        note_pool_gpu_copy(u.addr, u.size);   // no CPU snapshot of these pages until this copy has run
         g_sh_bytes_out += u.size;
         if (u.mirror.buf) {
             VkBufferCopy mc = {0, u.mirror.offset, u.size};
@@ -3208,6 +3214,12 @@ void shadows_after_dispatch() {
         }
     }
     if (any) gstamp("shadow out");
+    for (const ShadowUse& u : g_shadow_uses)
+        if (u.writes && !mirror_capture_on()) {   // graphics bindings made before the dispatch may name a CPU snapshot of the old bytes
+            g_dirty |= kVb | kDesc;
+            g_vb_dirty_mask = 0xFFFF;
+            break;
+        }
     g_shadow_uses.clear();
     g_shadowing = false;
     static uint64_t last_sweep = 0;
@@ -3405,6 +3417,8 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const VkDeviceSize ua = device().properties().limits.minUniformBufferOffsetAlignment;
                             out_draw_read(bind.addr, bind.size ? bind.size : 65536, ua && (bind.addr % ua) == 0, kOutDrawBuffer);   // resolve_read serves the copy
                         }
+                        // Resolved over the declared size: the slack below is only the binding's range, so resolve_read validates and
+                        // flushes the declared pages; the slack is read from the pool bytes at GPU time (no uniform snapshot).
                         BufRef br = resolve_read(bind.addr, bind.size, kReadUniform);
                         const VkDeviceSize align = device().properties().limits.minUniformBufferOffsetAlignment;
                         const float ufs = ufs_scale_for(d, idx);
