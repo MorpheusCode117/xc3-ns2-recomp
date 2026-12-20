@@ -3649,7 +3649,7 @@ int main(int argc, char **argv) {
         nxrt::FrameLimiter *frame_limiter = nxrt::play::limiter();
         g_frame_limiter = frame_limiter;
         const Xc3RenderIntent ri = resolve_xc3_render_intent();
-        if (ri.mode > 0 && !nxrt::config_has("gfx", "render_scale") && !nxrt::config_has("gfx", "output_scale")) {
+        if (ri.mode > 0 && xc3_main_sites_enabled() && !nxrt::config_has("gfx", "render_scale") && !nxrt::config_has("gfx", "output_scale")) {
             nxrt::gfx::tuning().game_handles_render_quality.store(true, std::memory_order_relaxed);
         }
         nxrt::nvn::BackendDesc bd;

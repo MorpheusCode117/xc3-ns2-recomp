@@ -15,7 +15,9 @@
 
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
+#include "nxrt/config.h"
 #include "nxrt/log.h"
+#include "nxrt/render_quality.h"
 
 struct NVNdlssNetworkBuilder;
 struct NVNdlssNetwork;
@@ -333,6 +335,20 @@ DlssOptimal dlss_optimal(int out_w, int out_h, int method) {
         // through its own dynamic resolution instead of us faking the record (HANDOVER 217).
         const float v = static_cast<float>(std::atof(mn));
         if (v > 0.0f && v <= hi) lo = v;
+    } else if (method == 0) {
+        const RenderQualityMode* rq = render_quality_mode(config_get_str("upscale", "render_quality", "").c_str());
+        const bool lock_sz = config_get_bool("upscale", "lock_render_size", false) || (rq && rq->share > 0.0);
+        if (lock_sz) {
+            // XC3 3.0.0 does not arm the 3.0.1 main-relative native_res hooks, so dynamic resolution would otherwise
+            // step down below its top 3D rung (1280x720 for 1920x1080, 1148x480 for 1720x720) to 7/8 or 0.5x
+            // (960x540, which nvn_gpu_texture.cpp caps at output scale). Raising the NGX floor to 0.665x locks XC3's
+            // dynamic resolution to its top 3D rung while leaving default/console settings unchanged.
+            constexpr float kTopRung = 0.665f;
+            if (kTopRung <= hi) {
+                lo = kTopRung;
+                if (scale < lo) scale = lo;
+            }
+        }
     }
     if (const char* sc = std::getenv("XC3_DLSS_SCALE")) {
         // Experiment (HANDOVER 219): the game chooses which network to build by matching its scene size to the
