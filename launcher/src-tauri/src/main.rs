@@ -9,6 +9,7 @@ mod dump;
 mod fsr;
 mod ini;
 mod locale;
+mod mods;
 mod play;
 mod settings;
 mod setup;
@@ -615,6 +616,42 @@ fn write_settings(app: AppHandle, edits: Vec<settings::Edit>) -> Result<(), Stri
     settings::apply(&game_dir_of(&cfg, &need_repo(&cfg)?), &edits)
 }
 
+#[tauri::command]
+fn list_mods(app: AppHandle) -> Result<mods::ModsSnapshot, String> {
+    let cfg = load_config(&app);
+    mods::list(&game_dir_of(&cfg, &need_repo(&cfg)?))
+}
+
+#[tauri::command]
+fn save_mods_state(app: AppHandle, order: Vec<String>, disabled: Vec<String>) -> Result<mods::ModsSnapshot, String> {
+    let cfg = load_config(&app);
+    mods::save_state(&game_dir_of(&cfg, &need_repo(&cfg)?), &order, &disabled)
+}
+
+#[tauri::command]
+fn install_mod_folder(app: AppHandle, state: State<play::PlayState>, source: String) -> Result<mods::ModsSnapshot, String> {
+    if state.0.lock().unwrap().state == "running" {
+        return Err("The game is running. Close it first: it keeps the mods folder open.".into());
+    }
+    let cfg = load_config(&app);
+    mods::install_folder(&game_dir_of(&cfg, &need_repo(&cfg)?), Path::new(&source))
+}
+
+#[tauri::command]
+fn open_mods_dir(app: AppHandle) -> Result<(), String> {
+    let cfg = load_config(&app);
+    let dir = mods::mods_dir(&game_dir_of(&cfg, &need_repo(&cfg)?));
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    play::open_with_shell(&dir)
+}
+
+#[tauri::command]
+fn open_mod_folder(app: AppHandle, name: String) -> Result<(), String> {
+    let cfg = load_config(&app);
+    let path = mods::mod_folder_path(&game_dir_of(&cfg, &need_repo(&cfg)?), &name)?;
+    play::open_with_shell(&path)
+}
+
 /// What one upscaler / frame generation feature finds (Settings): `found` only when every file it needs is in one folder.
 #[derive(Serialize)]
 struct FeatureFiles {
@@ -1044,6 +1081,11 @@ fn main() {
             save_dump,
             read_settings,
             write_settings,
+            list_mods,
+            save_mods_state,
+            install_mod_folder,
+            open_mods_dir,
+            open_mod_folder,
             upscaler_files,
             setup_status,
             start_setup,

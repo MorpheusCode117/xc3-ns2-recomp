@@ -1,6 +1,6 @@
 /*
  * English: the source text. Every key here is the fallback for the other packs.
- * Keys are dotted namespaces: nav.*, play.*, setup.*, settings.*, about.*, common.*.
+ * Keys are dotted namespaces: nav.*, play.*, setup.*, mods.*, settings.*, about.*, common.*.
  */
 export const en = {
   code: 'en',
@@ -10,6 +10,7 @@ export const en = {
     'nav.main': 'Main',
     'nav.play': 'Play',
     'nav.setup': 'Setup',
+    'nav.mods': 'Mods',
     'nav.settings': 'Settings',
     'nav.about': 'About',
     'window.title': 'Xenoblade Chronicles 3 Recomp',
@@ -372,5 +373,31 @@ export const en = {
     'settings.logPath.placeholder': 'nxrt.log',
     'settings.logPath.hint': 'The runtime writes its log here, relative to the run folder.',
     'setup.err.noAddon': 'The add-on content 010074F013263009 is missing. The game cannot run without it: use the complete .nup.',
+    'mods.title': 'Mods',
+    'mods.subtitle': 'Mod folders in your run folder, loaded over the game in priority order.',
+    'mods.enabledCount': '{enabled} of {total} enabled',
+    'mods.add': 'Add mod folder',
+    'mods.openFolder': 'Open mods folder',
+    'mods.refresh': 'Refresh',
+    'mods.pickTitle': 'Choose a mod folder to add',
+    'mods.added': 'Mod folder added.',
+    'mods.saved': 'Mod order saved.',
+    'mods.running': 'The game is running. Mod changes take effect on its next launch, and adding folders is disabled while it runs.',
+    'mods.rebuildBanner': 'ExeFS code patches changed or are waiting to be rebuilt: run Set up again before playing.',
+    'mods.rebuildAction': 'Open Setup',
+    'mods.emptyBefore': 'No mod folders yet. Put a mod folder in ',
+    'mods.emptyAfter': ', one folder per mod, holding a romfs/ and/or exefs/ tree.',
+    'mods.emptyHint': 'Use Add mod folder to copy one in, or copy folders there by hand and press Refresh.',
+    'mods.meta': '{romfs} RomFS file(s), {exefs} code patch(es)',
+    'mods.romfs': 'RomFS',
+    'mods.exefs': 'ExeFS',
+    'mods.pendingRebuild': 'Rebuild pending',
+    'mods.noFiles': 'No RomFS or ExeFS files found',
+    'mods.comma': 'Name has a comma: rename the folder',
+    'mods.commaTip': 'nxrt.ini stores [mods] lists separated by commas, so this folder cannot be enabled, disabled or reordered until it is renamed.',
+    'mods.moveUp': 'Move up (higher priority)',
+    'mods.moveDown': 'Move down (lower priority)',
+    'mods.open': 'Open mod folder',
+    'mods.toggle': 'Enable or disable mod',
   },
 };
