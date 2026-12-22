@@ -270,7 +270,11 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     // ones). The environment value wins over the file, so the per-session log works on both. --log stays for a
     // runtime that only knows the argument.
     c.env("NXRT_LOG", &log);
+    let ini_quad_split = ini_value(dir, "nvn", "quad_split").is_some();
     for (k, v) in read_launch_env(dir) {
+        if ini_quad_split && k.eq_ignore_ascii_case("NXRT_NVN_QUAD_SPLIT") {
+            continue;
+        }
         c.env(k, v);
     }
     // The runtime reads "nxrt.ini" from the working directory, and the working directory is not something the game
@@ -736,5 +740,56 @@ mod tests {
         std::fs::write(&ini, "[xc3]\nfps = 120\n").unwrap();
         assert_eq!(fps_env_for_dir(&dir), ("120".into(), "120".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_command_lets_ini_quad_split_override_legacy_launch_env() {
+        let root = std::env::temp_dir().join(format!("xc3-play-quad-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("app");
+
+        let first = root.join("zero");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("launch.env"), "NXRT_NVN_QUAD_SPLIT=16\nNXRT_NVN_FRONT_FACE_MODE=2\n").unwrap();
+        std::fs::write(first.join(crate::settings::GAME_INI), "[nvn]\nquad_split = 0\n").unwrap();
+        let cmd = package_command(&app, &first, &first.join("xc3_boot.exe"));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+        assert!(
+            !envs.iter().any(|(k, _)| k.eq_ignore_ascii_case("NXRT_NVN_QUAD_SPLIT")),
+            "nxrt.ini [nvn] quad_split must override launch.env: {envs:?}"
+        );
+        let front = envs.iter().find(|(k, _)| k == "NXRT_NVN_FRONT_FACE_MODE").and_then(|(_, v)| v.clone());
+        assert_eq!(front.as_deref(), Some("2"));
+
+        let second = root.join("mixed-case");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("launch.env"), "nxrt_nvn_quad_split=16\nNXRT_NVN_FRONT_FACE_MODE=2\n").unwrap();
+        std::fs::write(second.join(crate::settings::GAME_INI), "[nvn]\nquad_split = 4\n").unwrap();
+        let cmd = package_command(&app, &second, &second.join("xc3_boot.exe"));
+        assert!(
+            !cmd.get_envs().any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("NXRT_NVN_QUAD_SPLIT")),
+            "the key is matched case-insensitively"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_command_keeps_legacy_launch_env_quad_split_when_ini_omits_it() {
+        let root = std::env::temp_dir().join(format!("xc3-play-quad-split-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let app = root.join("app");
+        std::fs::write(root.join("launch.env"), "NXRT_NVN_QUAD_SPLIT=16\n").unwrap();
+        std::fs::write(root.join(crate::settings::GAME_INI), "[nvn]\nmirror_capture = off\n").unwrap();
+        let cmd = package_command(&app, &root, &root.join("xc3_boot.exe"));
+        let split = cmd
+            .get_envs()
+            .find(|(k, _)| k.to_string_lossy() == "NXRT_NVN_QUAD_SPLIT")
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(split.as_deref(), Some("16"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
