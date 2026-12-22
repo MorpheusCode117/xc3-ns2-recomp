@@ -5,7 +5,8 @@ vanilla one: the runtime folds the mod's files into the RomFS it hands the game,
 of the executable. Nothing in your dump is changed.
 
 The mod itself is not part of this project: it comes from its own authors, and it has to match the game version (3.0.0).
-The launcher has no mods page yet (#41), so you copy folders by hand.
+The launcher's **Mods** page can add mod folders, toggle them on or off, reorder load priority and open `<install>/mods/`;
+you can also copy folders by hand as described below.
 
 ## Game files (RomFS)
 
