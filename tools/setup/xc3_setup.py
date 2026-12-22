@@ -2145,7 +2145,8 @@ GAME_ENV = {
     "NXRT_MEMORY_LIMIT_GB": "24",
     "NXRT_XC3_FPS": "60",
     "NXRT_NVN_PRESENT_INTERVAL_HZ": "60",
-    "NXRT_NVN_QUAD_SPLIT": "16",
+    # NXRT_NVN_QUAD_SPLIT is deliberately not here: an env value wins over [nvn] quad_split in nxrt.ini, so a pin would
+    # make quad_split do nothing. xc3_boot.cpp sets the default 16 when nxrt.ini leaves it unset.
     # The light list's registration mask is derived after every list draw ([nvn] earlyz_mask, on by default) but only
     # for the shaders in [nvn] earlyz_fs, whose default is the eleven of the old list. The game's list now has more,
     # so those drew without a rebuilt mask and the black rectangle came back (measured 2026-11-18: "fs d3aa3541 writes
