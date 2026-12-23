@@ -40,6 +40,11 @@ void narrow(const wchar_t* src, size_t max_len, char (&dst)[N]) {
     dst[i] = '\0';
 }
 
+uint64_t luid_to_u64(LUID l) {
+    static_assert(sizeof(LUID) == sizeof(uint64_t), "LUID must be 8 bytes");
+    return (static_cast<uint64_t>(static_cast<uint32_t>(l.HighPart)) << 32) | static_cast<uint64_t>(l.LowPart);
+}
+
 // Finds the active CCD path whose source GDI device name equals gdi_name. Returns its target adapter id and target id.
 bool find_active_target(const wchar_t* gdi_name, LUID* adapter, UINT32* target_id, char* note, size_t cap) {
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
@@ -87,10 +92,11 @@ bool find_active_target(const wchar_t* gdi_name, LUID* adapter, UINT32* target_i
 }
 
 // Reads the advanced-colour flags and the SDR white level (in nits) for the monitor's active CCD target.
-bool read_ccd(const wchar_t* gdi_name, bool* adv_supported, bool* adv_enabled, float* sdr_white_nits, char* note, size_t cap) {
+bool read_ccd(const wchar_t* gdi_name, bool* adv_supported, bool* adv_enabled, float* sdr_white_nits, LUID* out_adapter, char* note, size_t cap) {
     LUID adapter{};
     UINT32 target_id = 0;
     if (!find_active_target(gdi_name, &adapter, &target_id, note, cap)) return false;
+    if (out_adapter) *out_adapter = adapter;
 
     DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO ac{};
     ac.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
@@ -140,6 +146,13 @@ bool read_dxgi(HMONITOR hmon, DisplayHdrInfo* out, DXGI_COLOR_SPACE_TYPE* color_
             DXGI_OUTPUT_DESC1 desc{};
             if (FAILED(output6->GetDesc1(&desc))) continue;
             if (desc.Monitor != hmon) continue;
+            if (!out->adapter_luid_valid) {
+                DXGI_ADAPTER_DESC1 ad{};
+                if (SUCCEEDED(adapter->GetDesc1(&ad)) && luid_to_u64(ad.AdapterLuid) != 0) {
+                    out->adapter_luid = luid_to_u64(ad.AdapterLuid);
+                    out->adapter_luid_valid = true;
+                }
+            }
 
             out->max_nits = desc.MaxLuminance;
             out->min_nits = desc.MinLuminance;
@@ -172,7 +185,12 @@ bool run(void* hwnd, DisplayHdrInfo* out) {
     // Both sources are read even if one fails, so the fields that were found are kept.
     bool adv_supported = false, adv_enabled = false;
     char ccd_note[48] = {};
-    const bool ccd_ok = read_ccd(info.szDevice, &adv_supported, &adv_enabled, &out->sdr_white_nits, ccd_note, sizeof ccd_note);
+    LUID ccd_adapter{};
+    const bool ccd_ok = read_ccd(info.szDevice, &adv_supported, &adv_enabled, &out->sdr_white_nits, &ccd_adapter, ccd_note, sizeof ccd_note);
+    if (ccd_ok && luid_to_u64(ccd_adapter) != 0) {
+        out->adapter_luid = luid_to_u64(ccd_adapter);
+        out->adapter_luid_valid = true;
+    }
 
     DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     char dxgi_note[48] = {};

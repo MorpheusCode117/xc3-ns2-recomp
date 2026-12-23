@@ -904,6 +904,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         p13.pNext = &p11;
         VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13};
         vkGetPhysicalDeviceProperties2(physical_, &pp);
+        static_assert(VK_LUID_SIZE == sizeof(uint64_t), "Vulkan LUID must be 8 bytes");
+        device_luid_valid_ = p11.deviceLUIDValid == VK_TRUE;
+        if (device_luid_valid_) std::memcpy(&device_luid_, p11.deviceLUID, sizeof(device_luid_));
+        else device_luid_ = 0;
         limits_.min_imported_host_alignment = features_.external_memory_host ? xh.minImportedHostPointerAlignment : 0;
         limits_.max_buffer_size = p13.maxBufferSize;
         limits_.min_subgroup_size = p13.minSubgroupSize;

@@ -4,6 +4,7 @@
 // shoulder extension that moves its asymptote to a display's peak, and the HDR10 and scRGB encodes of a scene-linear colour
 // where 1.0 is paper white. Plain float math; the only includes are the standard headers the .cpp needs.
 #pragma once
+#include <cstdint>
 
 namespace nxrt::extras {
 
@@ -60,6 +61,8 @@ struct HdrUiSplit {
     float ui_scale = 1.0f;
 };
 HdrUiSplit hdr_ui_split(bool hdr_output, float peak_ratio, float paper_white_nits, double ui_white_nits);
+bool hdr_auto_adapter_matches(bool display_luid_valid, uint64_t display_luid,
+                              bool device_luid_valid, uint64_t device_luid);
 
 // ---- HDR output encodes of a scene-linear colour where 1.0 = paper white ----------------------------------------------------------
 

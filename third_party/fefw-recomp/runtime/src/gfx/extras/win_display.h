@@ -3,12 +3,15 @@
 // luminance numbers. Windows only. The implementation reads the GDI device name and the HMONITOR, the CCD database for the
 // advanced-colour state and SDR white level, and a fresh DXGI factory for the luminance values. It never throws.
 #pragma once
+#include <cstdint>
 
 namespace nxrt::extras {
 
 struct DisplayHdrInfo {
     bool valid = false;            // the query found the monitor and answered
     bool hdr_enabled = false;      // Windows advanced colour (HDR) is on for this monitor
+    bool adapter_luid_valid = false;
+    uint64_t adapter_luid = 0;
     float max_nits = 0;            // peak luminance reported by the display (DXGI_OUTPUT_DESC1::MaxLuminance), 0 when unknown
     float min_nits = 0;            // DXGI_OUTPUT_DESC1::MinLuminance
     float max_fullframe_nits = 0;  // DXGI_OUTPUT_DESC1::MaxFullFrameLuminance
