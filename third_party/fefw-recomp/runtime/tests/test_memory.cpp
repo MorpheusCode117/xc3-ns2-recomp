@@ -70,6 +70,15 @@ bool host_mapped(uint64_t addr, uint64_t size) {
     return true;
 }
 
+// Runs a cleanup callback on scope exit, so tests still clean up when a check fails or a test returns early.
+template <class F>
+struct ScopeExit {
+    F fn;
+    ~ScopeExit() { fn(); }
+};
+template <class F>
+ScopeExit<F> on_scope_exit(F fn) { return ScopeExit<F>{fn}; }
+
 }  // namespace
 
 NXTEST(init_is_idempotent_and_reinitialises) {
@@ -625,4 +634,71 @@ NXTEST(alias_guard_reserves_until_released_or_mapped) {
     mem::shutdown();
     CHECK_EQ(VirtualQuery(reinterpret_cast<const void*>(base2), &mbi, sizeof mbi), sizeof mbi);
     CHECK_EQ(mbi.State, static_cast<DWORD>(MEM_FREE));
+}
+
+NXTEST(alias_init_falls_back_when_preferred_range_is_occupied) {
+    const uint64_t blocker_addrs[] = {mem::kAliasBase, mem::kAliasBase + 0x10000000ull};
+    for (uint64_t blocker_addr : blocker_addrs) {
+        mem::shutdown();
+        void* blocker = VirtualAlloc(reinterpret_cast<void*>(blocker_addr), static_cast<SIZE_T>(kGr), MEM_RESERVE, PAGE_NOACCESS);
+        auto blocker_cleanup = on_scope_exit([blocker] {
+            if (blocker) VirtualFree(blocker, 0, MEM_RELEASE);
+        });
+        auto shutdown_cleanup = on_scope_exit([] { mem::shutdown(); });
+        CHECK_EQ(reinterpret_cast<uint64_t>(blocker), blocker_addr);
+        if (blocker && reinterpret_cast<uint64_t>(blocker) == blocker_addr) {
+            CHECK(mem::init());
+            const uint64_t base = mem::alias_base();
+            CHECK(base != 0);
+            CHECK(base != mem::kAliasBase);
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (base) {
+                CHECK_EQ(VirtualQuery(reinterpret_cast<const void*>(base), &mbi, sizeof mbi), sizeof mbi);
+                CHECK_EQ(mbi.State, static_cast<DWORD>(MEM_RESERVE));
+            }
+            CHECK(mem::heap_create(kHeapSmall));
+            CHECK(mem::heap_commit(0, kGr));
+            const uint64_t view = mem::heap_alias(0, kGr, 0, mem::Prot::RW);
+            CHECK(view != 0);
+            if (view) {
+                CHECK(view >= base && view + kGr <= base + mem::kAliasSize);
+                word_at(view)[0] = 0x51A7F00Du;
+                CHECK_EQ(word_at(view)[0], 0x51A7F00Du);
+                CHECK(mem::heap_alias_unmap(view));
+            }
+            CHECK_EQ(mem::heap_alias_count(), 0u);
+            const uint64_t neighbors[] = {base + 0x1000000ull, (view ? view : base) + kGr};
+            if (base) {
+                for (uint64_t n : neighbors) {
+                    CHECK_EQ(VirtualQuery(reinterpret_cast<const void*>(n), &mbi, sizeof mbi), sizeof mbi);
+                    CHECK_EQ(mbi.State, static_cast<DWORD>(MEM_RESERVE));
+                    void* foreign = VirtualAlloc(reinterpret_cast<void*>(n), static_cast<SIZE_T>(kPg), MEM_RESERVE, PAGE_NOACCESS);
+                    CHECK(foreign == nullptr);
+                    if (foreign) VirtualFree(foreign, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+    mem::shutdown();
+}
+
+NXTEST(alias_range_free_rejects_unrelated_host_mapping) {
+    auto shutdown_cleanup = on_scope_exit([] { mem::shutdown(); });
+    mem::shutdown();
+    CHECK(mem::init());
+    const uint64_t base = mem::alias_base();
+    CHECK(base != 0);
+    CHECK(mem::alias_range_free(base, kGr));                    // free placeholder inside the alias window
+    CHECK(mem::alias_range_free(base + 0x100000, 2 * kGr));
+    void* foreign = VirtualAlloc(nullptr, static_cast<SIZE_T>(kGr), MEM_RESERVE, PAGE_NOACCESS);
+    auto foreign_cleanup = on_scope_exit([foreign] {
+        if (foreign) VirtualFree(foreign, 0, MEM_RELEASE);
+    });
+    CHECK(foreign != nullptr);
+    if (foreign) {
+        const uint64_t f = reinterpret_cast<uint64_t>(foreign);
+        CHECK(!(f < base + mem::kAliasSize && f + kGr > base));
+        CHECK(!mem::alias_range_free(f, kGr));
+    }
+    mem::shutdown();
 }

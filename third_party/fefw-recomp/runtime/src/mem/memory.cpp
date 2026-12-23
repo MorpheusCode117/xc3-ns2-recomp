@@ -14,6 +14,19 @@
 
 #include <windows.h>
 
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000
+#endif
+#ifndef MEM_REPLACE_PLACEHOLDER
+#define MEM_REPLACE_PLACEHOLDER 0x00004000
+#endif
+#ifndef MEM_PRESERVE_PLACEHOLDER
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#endif
+#ifndef MEM_COALESCE_PLACEHOLDERS
+#define MEM_COALESCE_PLACEHOLDERS 0x00000001
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -30,6 +43,33 @@ constexpr const char* kTag = "mem";
 constexpr uint64_t kAddrLimit = 0x800000000000ull;  // user-mode address limit of x64 Windows (47 bits)
 constexpr uint64_t kVmEnd = 0x8000000000ull;         // end of the address space reported by vm_query
 constexpr int kAliasTries = 16;
+
+// VirtualAlloc2 / MapViewOfFile3 / UnmapViewOfFile2 are resolved from kernelbase so nothing needs to link against them. The
+// unused MEM_EXTENDED_PARAMETER pointers are void* (ABI-identical; avoids SDK header differences under _WIN32_WINNT=0x0A00).
+using PFN_VirtualAlloc2 = void* (WINAPI*)(HANDLE, void*, SIZE_T, ULONG, ULONG, void*, ULONG);
+using PFN_MapViewOfFile3 = void* (WINAPI*)(HANDLE, HANDLE, void*, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+using PFN_UnmapViewOfFile2 = BOOL (WINAPI*)(HANDLE, void*, ULONG);
+
+struct AliasApi {
+    PFN_VirtualAlloc2 virtual_alloc2 = nullptr;
+    PFN_MapViewOfFile3 map_view_of_file3 = nullptr;
+    PFN_UnmapViewOfFile2 unmap_view_of_file2 = nullptr;
+    bool have_placeholders = false;
+};
+
+const AliasApi& alias_api() {
+    static const AliasApi api = [] {
+        AliasApi a;
+        const HMODULE kbase = GetModuleHandleW(L"kernelbase.dll");
+        if (!kbase) return a;
+        a.virtual_alloc2 = reinterpret_cast<PFN_VirtualAlloc2>(GetProcAddress(kbase, "VirtualAlloc2"));
+        a.map_view_of_file3 = reinterpret_cast<PFN_MapViewOfFile3>(GetProcAddress(kbase, "MapViewOfFile3"));
+        a.unmap_view_of_file2 = reinterpret_cast<PFN_UnmapViewOfFile2>(GetProcAddress(kbase, "UnmapViewOfFile2"));
+        a.have_placeholders = a.virtual_alloc2 && a.map_view_of_file3 && a.unmap_view_of_file2;
+        return a;
+    }();
+    return api;
+}
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
@@ -61,12 +101,16 @@ std::mutex g_fixed_mu;
 std::map<uint64_t, Fixed> g_fixed;
 
 // ---- module state ----
+// Lock order: g_state_mu -> g_heap_mu -> g_alias_base_mu, and in svc_memory.cpp g_mu -> g_alias_base_mu.
+// g_alias_base_mu never acquires any other lock (OS calls only), so placeholder state can be read from any of those paths.
 std::mutex g_state_mu;                    // init / shutdown
 std::atomic<bool> g_inited{false};
 std::atomic<uint64_t> g_default_heap{0};  // bytes, from Config or [memory] heap_gb
 std::mutex g_alias_base_mu;
 std::atomic<uint64_t> g_alias_base{0};
-std::atomic<uint64_t> g_alias_guard{0};   // init()-time MEM_RESERVE holding the alias window before Vulkan/drivers load
+std::atomic<uint64_t> g_alias_guard{0};   // init()-time window start: the placeholder window, or a legacy MEM_RESERVE guard
+uint64_t g_alias_ph_base = 0;             // start of the init-time placeholder window (0 = legacy guard mode); g_alias_base_mu
+std::map<uint64_t, uint64_t> g_alias_free_ph;   // free placeholder intervals (start -> size), maximally coalesced; g_alias_base_mu
 
 bool host_range_free(uint64_t base, uint64_t size, MEMORY_BASIC_INFORMATION* blocker = nullptr) {
     uint64_t cur = base;
@@ -85,37 +129,204 @@ bool host_range_free(uint64_t base, uint64_t size, MEMORY_BASIC_INFORMATION* blo
     return true;
 }
 
+// Candidate alias windows in priority order: kAliasBase, the old fallbacks, then a 256 MiB scan of [0x0800000000, kMainBase).
+// The scan skips values already tried as preferred candidates so no address is probed twice.
+struct AliasCandidates {
+    uint64_t preferred[5] = {kAliasBase, 0x4000000000ull, 0x3000000000ull, 0x1000000000ull, 0x5000000000ull};
+    size_t next_preferred = 0;
+    uint64_t scan = 0x0800000000ull;
+
+    bool next(uint64_t* out) {
+        while (next_preferred < 5) {
+            const uint64_t cand = preferred[next_preferred++];
+            if (cand + kAliasSize <= kMainBase) {
+                *out = cand;
+                return true;
+            }
+        }
+        while (scan + kAliasSize <= kMainBase) {
+            const uint64_t cand = scan;
+            scan += 0x10000000ull;
+            bool duplicate = false;
+            for (uint64_t p : preferred) duplicate = duplicate || p == cand;
+            if (duplicate) continue;
+            *out = cand;
+            return true;
+        }
+        return false;
+    }
+};
+
+void log_alias_fallback(uint64_t cand, const MEMORY_BASIC_INFORMATION& blocker) {
+    NXLOG_W(kTag, "alias region %llx (+%llx) blocked on host at %p (+%llx, state 0x%lx, type 0x%lx); using %llx instead",
+            static_cast<unsigned long long>(kAliasBase), static_cast<unsigned long long>(kAliasSize), blocker.BaseAddress,
+            static_cast<unsigned long long>(blocker.RegionSize), static_cast<unsigned long>(blocker.State),
+            static_cast<unsigned long>(blocker.Type), static_cast<unsigned long long>(cand));
+}
+
+// Lazy alias window when init() did not reserve regions: 0 when no free 128 GiB window exists (not the blocked kAliasBase).
 uint64_t select_alias_base() {
     MEMORY_BASIC_INFORMATION blocker{};
-    if (host_range_free(kAliasBase, kAliasSize, &blocker)) return kAliasBase;
-    static constexpr uint64_t kPreferred[] = {
-        0x4000000000ull, 0x3000000000ull, 0x1000000000ull, 0x5000000000ull,
-    };
-    for (uint64_t cand : kPreferred) {
-        if (cand + kAliasSize <= kMainBase && host_range_free(cand, kAliasSize)) {
-            NXLOG_W(kTag, "alias region %llx (+%llx) blocked on host at %p (+%llx, state 0x%lx, type 0x%lx); using %llx instead",
-                    static_cast<unsigned long long>(kAliasBase), static_cast<unsigned long long>(kAliasSize),
-                    blocker.BaseAddress, static_cast<unsigned long long>(blocker.RegionSize),
-                    static_cast<unsigned long>(blocker.State), static_cast<unsigned long>(blocker.Type),
-                    static_cast<unsigned long long>(cand));
-            return cand;
-        }
+    AliasCandidates candidates;
+    uint64_t cand = 0;
+    while (candidates.next(&cand)) {
+        const bool free = cand == kAliasBase ? host_range_free(cand, kAliasSize, &blocker) : host_range_free(cand, kAliasSize);
+        if (!free) continue;
+        if (cand != kAliasBase) log_alias_fallback(cand, blocker);
+        return cand;
     }
-    for (uint64_t cand = 0x0800000000ull; cand + kAliasSize <= kMainBase; cand += 0x10000000ull) {
-        if (host_range_free(cand, kAliasSize)) {
-            NXLOG_W(kTag, "alias region %llx (+%llx) blocked on host at %p (+%llx, state 0x%lx, type 0x%lx); using %llx instead",
-                    static_cast<unsigned long long>(kAliasBase), static_cast<unsigned long long>(kAliasSize),
-                    blocker.BaseAddress, static_cast<unsigned long long>(blocker.RegionSize),
-                    static_cast<unsigned long>(blocker.State), static_cast<unsigned long>(blocker.Type),
-                    static_cast<unsigned long long>(cand));
-            return cand;
-        }
+    NXLOG_W(kTag, "alias region %llx (+%llx) blocked on host at %p (+%llx, state 0x%lx, type 0x%lx) and no free 128 GiB window found",
+            static_cast<unsigned long long>(kAliasBase), static_cast<unsigned long long>(kAliasSize), blocker.BaseAddress,
+            static_cast<unsigned long long>(blocker.RegionSize), static_cast<unsigned long>(blocker.State),
+            static_cast<unsigned long>(blocker.Type));
+    return 0;
+}
+
+// Removes [addr, addr+size) from the free placeholder map (g_alias_base_mu held) by splitting its covering placeholder so the
+// exact range is its own placeholder ready for MEM_REPLACE_PLACEHOLDER. False leaves the map unchanged.
+bool carve_placeholder_locked(uint64_t addr, uint64_t size) {
+    if (size == 0 || addr % kAllocGranularity != 0 || size % kAllocGranularity != 0 || addr + size < addr) return false;
+    const uint64_t end = addr + size;
+    const uint64_t ph_end = g_alias_ph_base + kAliasSize;
+    if (addr < g_alias_ph_base || end > ph_end) return false;
+    auto it = g_alias_free_ph.upper_bound(addr);
+    if (it == g_alias_free_ph.begin()) return false;
+    --it;
+    const uint64_t p_start = it->first;
+    const uint64_t p_end = p_start + it->second;
+    if (p_start > addr || p_end < end) return false;
+    if (p_start == addr && p_end == end) {
+        g_alias_free_ph.erase(it);
+        return true;
     }
-    NXLOG_W(kTag, "alias region %llx (+%llx) blocked on host at %p (+%llx) and no free 128 GiB window found; keeping %llx",
-            static_cast<unsigned long long>(kAliasBase), static_cast<unsigned long long>(kAliasSize),
-            blocker.BaseAddress, static_cast<unsigned long long>(blocker.RegionSize),
-            static_cast<unsigned long long>(kAliasBase));
-    return kAliasBase;
+    if (p_start == addr) {   // prefix: split into [addr, end) (the carved range) and [end, p_end)
+        if (!VirtualFree(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return false;
+        g_alias_free_ph.erase(it);
+        g_alias_free_ph[end] = p_end - end;
+        return true;
+    }
+    if (p_end == end) {      // suffix: split into [p_start, addr) and [addr, end)
+        if (!VirtualFree(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return false;
+        it->second = addr - p_start;
+        return true;
+    }
+    // Strict interior: split [p_start, p_end) at addr, then split [addr, p_end) at end.
+    if (!VirtualFree(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(p_end - addr), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+        return false;
+    }
+    it->second = addr - p_start;
+    auto mid = g_alias_free_ph.emplace(addr, p_end - addr).first;
+    if (!VirtualFree(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+        if (!VirtualFree(reinterpret_cast<void*>(p_start), static_cast<SIZE_T>(p_end - p_start),
+                         MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
+            NXLOG_W(kTag, "alias placeholder %llx (+%llx): coalescing back failed, error %lu", static_cast<unsigned long long>(addr),
+                    static_cast<unsigned long long>(size), static_cast<unsigned long>(GetLastError()));
+        } else {
+            g_alias_free_ph.erase(mid);
+            it->second = p_end - p_start;
+        }
+        return false;
+    }
+    g_alias_free_ph.erase(mid);
+    g_alias_free_ph[end] = p_end - end;
+    return true;
+}
+
+// [addr, addr+size) is a placeholder again (after VirtualFree / UnmapViewOfFile2 with MEM_PRESERVE_PLACEHOLDER); record it in
+// g_alias_free_ph and coalesce it with any adjacent free placeholder (g_alias_base_mu held).
+void return_placeholder_locked(uint64_t addr, uint64_t size) {
+    if (size == 0 || addr + size < addr) return;
+    const uint64_t end = addr + size;
+    auto left = g_alias_free_ph.end();
+    auto it = g_alias_free_ph.upper_bound(addr);
+    if (it != g_alias_free_ph.begin()) {
+        auto p = std::prev(it);
+        if (p->first + p->second == addr) left = p;
+    }
+    const auto right = g_alias_free_ph.find(end);
+    if (left == g_alias_free_ph.end() && right == g_alias_free_ph.end()) {
+        g_alias_free_ph[addr] = size;
+        return;
+    }
+    const uint64_t merged_start = left == g_alias_free_ph.end() ? addr : left->first;
+    const uint64_t merged_end = right == g_alias_free_ph.end() ? end : end + right->second;
+    if (!VirtualFree(reinterpret_cast<void*>(merged_start), static_cast<SIZE_T>(merged_end - merged_start),
+                     MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
+        NXLOG_W(kTag, "alias placeholder %llx (+%llx): coalescing with neighbours failed, error %lu",
+                static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size),
+                static_cast<unsigned long>(GetLastError()));
+        g_alias_free_ph[addr] = size;
+        return;
+    }
+    if (left != g_alias_free_ph.end()) g_alias_free_ph.erase(left);
+    if (right != g_alias_free_ph.end()) g_alias_free_ph.erase(right);
+    g_alias_free_ph[merged_start] = merged_end - merged_start;
+}
+
+// Reserves the whole alias window for init() (g_alias_base_mu held). With VirtualAlloc2 the window is one big placeholder so
+// alias_reserve / heap_alias can replace just their pages and restore them on release (issue #72); hosts without placeholder
+// support keep the old single MEM_RESERVE guard.
+bool reserve_alias_window_locked() {
+    const AliasApi& api = alias_api();
+    MEMORY_BASIC_INFORMATION blocker{};
+    AliasCandidates candidates;
+    uint64_t cand = 0;
+    DWORD last_error = 0;
+    while (candidates.next(&cand)) {
+        if (!host_range_free(cand, kAliasSize, cand == kAliasBase ? &blocker : nullptr)) continue;
+        void* p = nullptr;
+        bool placeholder = false;
+        if (api.have_placeholders) {
+            p = api.virtual_alloc2(GetCurrentProcess(), reinterpret_cast<void*>(cand), static_cast<SIZE_T>(kAliasSize),
+                                   MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
+            if (p) {
+                placeholder = true;
+            } else {
+                last_error = GetLastError();   // e.g. ERROR_INVALID_PARAMETER on a host without placeholders
+            }
+        }
+        if (!p) {
+            SetLastError(0);
+            p = VirtualAlloc(reinterpret_cast<void*>(cand), static_cast<SIZE_T>(kAliasSize), MEM_RESERVE, PAGE_NOACCESS);
+            if (!p) last_error = GetLastError();
+        }
+        if (!p) continue;
+        if (reinterpret_cast<uint64_t>(p) != cand) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            last_error = ERROR_INVALID_ADDRESS;
+            continue;
+        }
+        g_alias_ph_base = placeholder ? cand : 0;
+        g_alias_free_ph.clear();
+        if (placeholder) g_alias_free_ph[cand] = kAliasSize;
+        g_alias_guard.store(cand, std::memory_order_release);
+        g_alias_base.store(cand, std::memory_order_release);
+        if (cand != kAliasBase) log_alias_fallback(cand, blocker);
+        NXLOG_I(kTag, "init: alias window %llx (+%llx) %s", static_cast<unsigned long long>(cand),
+                static_cast<unsigned long long>(kAliasSize), placeholder ? "placeholders" : "reserved");
+        return true;
+    }
+    NXLOG_E(kTag,
+            "init: could not reserve the alias window %llx (+%llx): preferred range blocked at %p (+%llx, state 0x%lx, type "
+            "0x%lx), error %lu",
+            static_cast<unsigned long long>(kAliasBase), static_cast<unsigned long long>(kAliasSize), blocker.BaseAddress,
+            static_cast<unsigned long long>(blocker.RegionSize), static_cast<unsigned long>(blocker.State),
+            static_cast<unsigned long>(blocker.Type), static_cast<unsigned long>(last_error));
+    g_alias_ph_base = 0;
+    g_alias_free_ph.clear();
+    g_alias_guard.store(0, std::memory_order_release);
+    g_alias_base.store(0, std::memory_order_release);
+    return false;
+}
+
+// Releases init()'s legacy MEM_RESERVE guard before a mapping needs the host pages inside it (g_alias_base_mu held).
+void release_legacy_guard_locked() {
+    if (g_alias_ph_base != 0) return;
+    const uint64_t guard = g_alias_guard.exchange(0, std::memory_order_acq_rel);
+    if (guard && !VirtualFree(reinterpret_cast<void*>(guard), 0, MEM_RELEASE)) {
+        NXLOG_W(kTag, "alias guard %llx: VirtualFree failed, error %lu", static_cast<unsigned long long>(guard),
+                static_cast<unsigned long>(GetLastError()));
+    }
 }
 
 std::mutex g_kernel_mu;
@@ -139,6 +350,7 @@ std::atomic<uint64_t> g_heap_epoch{0};    // bumped by every change of the table
 struct Alias {
     uint64_t size;
     uint64_t offset;                      // section offset of the first byte of the view
+    bool placeholder;                     // view replaced an alias placeholder (unmap with MEM_PRESERVE_PLACEHOLDER + coalesce)
 };
 std::map<uint64_t, Alias> g_aliases;      // view address -> record
 // Alias region in use: start -> size for every live view and for every candidate address the kernel refused.
@@ -306,13 +518,91 @@ void init_heap_tables(uint64_t size) {
     if (!g_heap_veh) NXLOG_W(kTag, "AddVectoredExceptionHandler failed: the heap cannot commit lazily");
 }
 
-// First address >= from at which `size` bytes are free in the alias region; 0 when there is none.
+// Maps section pages [offset, offset + size) at exactly `target` inside the init-time alias placeholder window: carves the
+// placeholder and replaces it with a MapViewOfFile3 view (issue #72). Called with g_heap_mu held; takes g_alias_base_mu here
+// (order g_heap_mu -> g_alias_base_mu). 1 = mapped, 0 = target outside the placeholder window (use MapViewOfFileEx), -1 = failed.
+int map_placeholder_view(uint64_t target, uint64_t size, uint64_t offset, DWORD prot) {
+    std::lock_guard lk(g_alias_base_mu);
+    if (g_alias_ph_base == 0) return 0;
+    const uint64_t end = target + size;
+    const uint64_t ph_end = g_alias_ph_base + kAliasSize;
+    if (end < target || target >= ph_end || end <= g_alias_ph_base) return 0;
+    if (target < g_alias_ph_base || end > ph_end) {
+        NXLOG_W(kTag, "heap_alias %llx (+%llx): partially overlaps the alias placeholder window %llx",
+                static_cast<unsigned long long>(target), static_cast<unsigned long long>(size),
+                static_cast<unsigned long long>(g_alias_ph_base));
+        return -1;
+    }
+    if (!carve_placeholder_locked(target, size)) {
+        NXLOG_E(kTag, "heap_alias %llx (+%llx): carving the alias placeholder failed, error %lu",
+                static_cast<unsigned long long>(target), static_cast<unsigned long long>(size),
+                static_cast<unsigned long>(GetLastError()));
+        return -1;
+    }
+    const AliasApi& api = alias_api();
+    void* v = api.have_placeholders
+                  ? api.map_view_of_file3(g_section, GetCurrentProcess(), reinterpret_cast<void*>(target),
+                                          static_cast<ULONG64>(offset), static_cast<SIZE_T>(size), MEM_REPLACE_PLACEHOLDER, prot,
+                                          nullptr, 0)
+                  : nullptr;
+    const DWORD error = GetLastError();
+    if (!v || reinterpret_cast<uint64_t>(v) != target) {
+        if (v) {
+            if (api.unmap_view_of_file2) api.unmap_view_of_file2(GetCurrentProcess(), v, 0);
+            else UnmapViewOfFile(v);
+        }
+        return_placeholder_locked(target, size);
+        NXLOG_E(kTag, "heap_alias %llx (+%llx): MapViewOfFile3 failed, error %lu", static_cast<unsigned long long>(target),
+                static_cast<unsigned long long>(size), static_cast<unsigned long>(error));
+        return -1;
+    }
+    return 1;
+}
+
+// First address >= from at which `size` bytes are free in the alias region; 0 when there is none. Called with g_heap_mu held.
 uint64_t find_free_alias(uint64_t from, uint64_t size) {
     const uint64_t base = alias_base();
+    if (base == 0) return 0;
     const uint64_t limit = base + kAliasSize;
     uint64_t cand = std::max(from, base);
+    // Placeholder window: candidate views must land inside a free placeholder interval that also fits `size`.
+    std::map<uint64_t, uint64_t> free_ph;
+    uint64_t ph_base = 0;
+    {
+        std::lock_guard lk(g_alias_base_mu);
+        if (g_alias_ph_base != 0) {
+            ph_base = g_alias_ph_base;
+            free_ph = g_alias_free_ph;
+        }
+    }
+    const uint64_t ph_end = ph_base ? ph_base + kAliasSize : 0;
     for (;;) {
         if (cand >= limit || size > limit - cand) return 0;
+        if (ph_base != 0 && cand >= ph_base && cand < ph_end) {
+            bool fits = false;
+            auto pit = free_ph.upper_bound(cand);
+            if (pit != free_ph.begin()) {
+                auto p = std::prev(pit);
+                if (cand < p->first + p->second) {
+                    if (p->first + p->second - cand >= size) {
+                        fits = true;
+                    } else if (pit != free_ph.end()) {
+                        cand = pit->first;
+                    } else {
+                        return 0;
+                    }
+                } else if (pit != free_ph.end()) {
+                    cand = pit->first;
+                } else {
+                    return 0;
+                }
+            } else if (pit != free_ph.end()) {
+                cand = pit->first;
+            } else {
+                return 0;
+            }
+            if (!fits) continue;
+        }
         bool moved = false;
         auto it = g_alias_used.upper_bound(cand);
         if (it != g_alias_used.begin()) {
@@ -361,23 +651,17 @@ bool init(const Config& cfg) {
             return false;
         }
         // Hold the alias window BEFORE Vulkan / ICDs initialize so bottom-up 256 GiB driver VA arenas (issue #33) cannot
-        // swallow 0x2000000000..0x4000000000; released lazily once the guest / heap starts mapping inside it.
-        std::lock_guard al(g_alias_base_mu);
-        uint64_t chosen = g_alias_base.load(std::memory_order_relaxed);
-        if (!chosen) {
-            chosen = select_alias_base();
-            g_alias_base.store(chosen, std::memory_order_release);
+        // swallow 0x2000000000..0x4000000000. Placeholder-backed where the host supports it (issue #72); failure fails init.
+        bool alias_ok = true;
+        {
+            std::lock_guard al(g_alias_base_mu);
+            if (g_alias_guard.load(std::memory_order_relaxed) == 0) alias_ok = reserve_alias_window_locked();
         }
-        if (g_alias_guard.load(std::memory_order_relaxed) == 0) {
-            void* guard = VirtualAlloc(reinterpret_cast<void*>(chosen), static_cast<SIZE_T>(kAliasSize), MEM_RESERVE, PAGE_NOACCESS);
-            if (guard && reinterpret_cast<uint64_t>(guard) == chosen) {
-                g_alias_guard.store(chosen, std::memory_order_release);
-            } else {
-                const DWORD err = guard ? 0 : GetLastError();
-                if (guard) VirtualFree(guard, 0, MEM_RELEASE);
-                NXLOG_W(kTag, "init: alias guard %llx (+%llx) failed (error %lu)", static_cast<unsigned long long>(chosen),
-                        static_cast<unsigned long long>(kAliasSize), static_cast<unsigned long>(err));
-            }
+        if (!alias_ok) {
+            NXLOG_E(kTag, "init failed: the alias window could not be reserved");
+            release_fixed(kKernelBase);
+            release_fixed(kStackBase);
+            return false;
         }
     }
     {
@@ -397,9 +681,23 @@ void shutdown() {
     {
         std::lock_guard hl(g_heap_mu);
         for (auto& [view, rec] : g_aliases) {
-            (void)rec;
+            if (rec.placeholder) {
+                std::lock_guard al(g_alias_base_mu);
+                if (g_alias_ph_base != 0) {
+                    const AliasApi& api = alias_api();
+                    if (api.have_placeholders &&
+                        api.unmap_view_of_file2(GetCurrentProcess(), reinterpret_cast<void*>(view), MEM_PRESERVE_PLACEHOLDER)) {
+                        return_placeholder_locked(view, rec.size);
+                        continue;
+                    }
+                    const DWORD e = GetLastError();
+                    NXLOG_E(kTag, "shutdown: UnmapViewOfFile2(alias %llx) failed, error %lu", static_cast<unsigned long long>(view),
+                            static_cast<unsigned long>(e));
+                    continue;
+                }
+            }
             if (!UnmapViewOfFile(reinterpret_cast<void*>(view))) {
-                DWORD e = GetLastError();
+                const DWORD e = GetLastError();
                 NXLOG_E(kTag, "shutdown: UnmapViewOfFile(alias %llx) failed, error %lu",
                         static_cast<unsigned long long>(view), static_cast<unsigned long>(e));
             }
@@ -451,6 +749,22 @@ void shutdown() {
 void release_alias_guard() {
     if (g_alias_guard.load(std::memory_order_acquire) == 0) return;
     std::lock_guard lk(g_alias_base_mu);
+    if (g_alias_ph_base != 0) {
+        const uint64_t base = g_alias_ph_base;
+        for (const auto& [start, size] : g_alias_free_ph) {
+            (void)size;
+            if (!VirtualFree(reinterpret_cast<void*>(start), 0, MEM_RELEASE)) {
+                NXLOG_W(kTag, "release_alias_guard %llx: VirtualFree failed, error %lu", static_cast<unsigned long long>(start),
+                        static_cast<unsigned long>(GetLastError()));
+            }
+        }
+        g_alias_free_ph.clear();
+        g_alias_ph_base = 0;
+        g_alias_guard.store(0, std::memory_order_release);
+        NXLOG_D(kTag, "released alias placeholder window at %llx (+%llx)", static_cast<unsigned long long>(base),
+                static_cast<unsigned long long>(kAliasSize));
+        return;
+    }
     const uint64_t guard = g_alias_guard.exchange(0, std::memory_order_acq_rel);
     if (!guard) return;
     if (!VirtualFree(reinterpret_cast<void*>(guard), 0, MEM_RELEASE)) {
@@ -467,8 +781,137 @@ uint64_t alias_base() {
     std::lock_guard lk(g_alias_base_mu);
     if (const uint64_t cached = g_alias_base.load(std::memory_order_relaxed)) return cached;
     const uint64_t chosen = select_alias_base();
-    g_alias_base.store(chosen, std::memory_order_release);
+    if (chosen) g_alias_base.store(chosen, std::memory_order_release);
     return chosen;
+}
+
+bool alias_range_free(uint64_t addr, uint64_t size) {
+    if (size == 0 || addr + size < addr || addr % kAllocGranularity != 0 || size % kAllocGranularity != 0) return false;
+    {
+        std::lock_guard lk(g_alias_base_mu);
+        if (g_alias_ph_base != 0) {
+            const uint64_t end = addr + size;
+            const uint64_t ph_end = g_alias_ph_base + kAliasSize;
+            if (addr < ph_end && end > g_alias_ph_base) {
+                if (addr < g_alias_ph_base || end > ph_end) return false;   // partial overlap: not host-free
+                bool free_ph = false;
+                auto it = g_alias_free_ph.upper_bound(addr);
+                if (it != g_alias_free_ph.begin()) {
+                    auto p = std::prev(it);
+                    free_ph = p->first <= addr && end <= p->first + p->second;
+                }
+                if (!free_ph) return false;
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) != sizeof mbi) return false;
+                return mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE && mbi.Protect == 0 &&
+                       reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize >= end;
+            }
+        } else {
+            const uint64_t guard = g_alias_guard.load(std::memory_order_acquire);
+            if (guard != 0 && guard + kAliasSize >= guard) {
+                const uint64_t guard_end = guard + kAliasSize;
+                const uint64_t end = addr + size;
+                if (addr < guard_end && end > guard) {
+                    if (addr < guard || end > guard_end) return false;   // partial overlap: not host-free
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) != sizeof mbi) return false;
+                    return mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE && mbi.Protect == 0 &&
+                           reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize >= end;
+                }
+            }
+        }
+    }
+    return host_range_free(addr, size);
+}
+
+void* alias_reserve(uint64_t addr, uint64_t size, bool write_watch, uint32_t prot) {
+    if (size == 0 || addr + size < addr || addr % kAllocGranularity != 0 || size % kAllocGranularity != 0) return nullptr;
+    std::lock_guard lk(g_alias_base_mu);
+    if (g_alias_ph_base != 0) {
+        const uint64_t end = addr + size;
+        const uint64_t ph_end = g_alias_ph_base + kAliasSize;
+        if (addr < ph_end && end > g_alias_ph_base) {
+            if (addr < g_alias_ph_base || end > ph_end) {
+                NXLOG_W(kTag, "alias_reserve %llx (+%llx): partially overlaps the alias placeholder window %llx",
+                        static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size),
+                        static_cast<unsigned long long>(g_alias_ph_base));
+                return nullptr;
+            }
+            if (!carve_placeholder_locked(addr, size)) {
+                NXLOG_E(kTag, "alias_reserve %llx (+%llx): carving the alias placeholder failed, error %lu",
+                        static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size),
+                        static_cast<unsigned long>(GetLastError()));
+                return nullptr;
+            }
+            const AliasApi& api = alias_api();
+            void* p = api.have_placeholders
+                          ? api.virtual_alloc2(GetCurrentProcess(), reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size),
+                                               MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | (write_watch ? MEM_WRITE_WATCH : 0), prot,
+                                               nullptr, 0)
+                          : nullptr;
+            const DWORD error = GetLastError();
+            if (!p || reinterpret_cast<uint64_t>(p) != addr) {
+                if (p) VirtualFree(p, 0, MEM_RELEASE);
+                return_placeholder_locked(addr, size);
+                NXLOG_E(kTag, "alias_reserve %llx (+%llx): replacing the alias placeholder failed, error %lu",
+                        static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size),
+                        static_cast<unsigned long>(error));
+                return nullptr;
+            }
+            return p;
+        }
+    } else {
+        release_legacy_guard_locked();
+    }
+    void* p = VirtualAlloc(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size),
+                           MEM_RESERVE | (write_watch ? MEM_WRITE_WATCH : 0), prot);
+    if (!p) {
+        const DWORD error = GetLastError();
+        NXLOG_E(kTag, "alias_reserve %llx (+%llx): VirtualAlloc failed, error %lu", static_cast<unsigned long long>(addr),
+                static_cast<unsigned long long>(size), static_cast<unsigned long>(error));
+        return nullptr;
+    }
+    if (reinterpret_cast<uint64_t>(p) != addr) {
+        VirtualFree(p, 0, MEM_RELEASE);
+        NXLOG_E(kTag, "alias_reserve %llx (+%llx): VirtualAlloc landed at %p instead", static_cast<unsigned long long>(addr),
+                static_cast<unsigned long long>(size), p);
+        return nullptr;
+    }
+    return p;
+}
+
+bool alias_release(uint64_t addr, uint64_t size) {
+    std::lock_guard lk(g_alias_base_mu);
+    if (g_alias_ph_base != 0) {
+        const uint64_t ph_base = g_alias_ph_base;
+        const uint64_t ph_end = ph_base + kAliasSize;
+        const uint64_t end = addr + size;
+        const bool overflow = end < addr;
+        const bool overlaps = size == 0 ? addr >= ph_base && addr < ph_end
+                                        : overflow ? addr < ph_end || end > ph_base : addr < ph_end && end > ph_base;
+        if (overlaps) {
+            if (size == 0 || overflow || addr % kAllocGranularity != 0 || size % kAllocGranularity != 0) {
+                NXLOG_W(kTag, "alias_release %llx (+%llx): invalid range overlapping the alias placeholder window %llx",
+                        static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size),
+                        static_cast<unsigned long long>(ph_base));
+                return false;
+            }
+            if (addr < ph_base || end > ph_end) {
+                NXLOG_W(kTag, "alias_release %llx (+%llx): partially overlaps the alias placeholder window %llx",
+                        static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size),
+                        static_cast<unsigned long long>(ph_base));
+                return false;
+            }
+            if (!VirtualFree(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                NXLOG_E(kTag, "alias_release %llx (+%llx): VirtualFree failed, error %lu", static_cast<unsigned long long>(addr),
+                        static_cast<unsigned long long>(size), static_cast<unsigned long>(GetLastError()));
+                return false;
+            }
+            return_placeholder_locked(addr, size);
+            return true;
+        }
+    }
+    return VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE) != 0;
 }
 
 bool initialised() { return g_inited.load(); }
@@ -875,7 +1318,6 @@ uint64_t heap_granted() {     // the guest's SetHeapSize value
 }
 
 uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
-    release_alias_guard();
     std::lock_guard lk(g_heap_mu);
     if (!g_heap_size || !g_section) {
         NXLOG_W(kTag, "heap_alias: %s", g_heap_size ? "the heap is private memory (no section): no alias views" : "no heap");
@@ -894,25 +1336,39 @@ uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
     // A view of a granted page that is not committed yet would read zeros the guest never wrote: commit first (lazy commit).
     if (!heap_touch_locked(kHeapBase + offset, kHeapBase + offset + size)) return 0;
     const DWORD access = (p == Prot::R) ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS;
+    const DWORD view_prot = (p == Prot::R) ? PAGE_READONLY : PAGE_READWRITE;
     const DWORD off_hi = static_cast<DWORD>(offset >> 32);
     const DWORD off_lo = static_cast<DWORD>(offset & 0xFFFFFFFFu);
 
     ww::ban_section(offset, size);   // before the view exists: writes through it would not fault in the primary view
     if (at != 0) {
-        void* v = MapViewOfFileEx(g_section, access, off_hi, off_lo, static_cast<SIZE_T>(size), reinterpret_cast<void*>(at));
-        if (!v) {
-            DWORD e = GetLastError();
-            NXLOG_E(kTag, "heap_alias at %llx (section %llx, +%llx): MapViewOfFileEx failed, error %lu",
-                    static_cast<unsigned long long>(at), static_cast<unsigned long long>(offset),
-                    static_cast<unsigned long long>(size), static_cast<unsigned long>(e));
-            return 0;
+        const int mapped = map_placeholder_view(at, size, offset, view_prot);
+        if (mapped < 0) return 0;
+        if (mapped == 0) {
+            {
+                std::lock_guard al(g_alias_base_mu);
+                release_legacy_guard_locked();
+            }
+            void* v = MapViewOfFileEx(g_section, access, off_hi, off_lo, static_cast<SIZE_T>(size), reinterpret_cast<void*>(at));
+            if (!v) {
+                const DWORD e = GetLastError();
+                NXLOG_E(kTag, "heap_alias at %llx (section %llx, +%llx): MapViewOfFileEx failed, error %lu",
+                        static_cast<unsigned long long>(at), static_cast<unsigned long long>(offset),
+                        static_cast<unsigned long long>(size), static_cast<unsigned long>(e));
+                return 0;
+            }
+            if (reinterpret_cast<uint64_t>(v) != at) {
+                UnmapViewOfFile(v);
+                NXLOG_E(kTag, "heap_alias: view landed at %p, not %llx", v, static_cast<unsigned long long>(at));
+                return 0;
+            }
+            g_aliases.emplace(at, Alias{size, offset, false});
+            g_alias_used[at] = size;
+            NXLOG_I(kTag, "heap alias: section %llx (+%llx) at %llx", static_cast<unsigned long long>(offset),
+                    static_cast<unsigned long long>(size), static_cast<unsigned long long>(at));
+            return at;
         }
-        if (reinterpret_cast<uint64_t>(v) != at) {
-            UnmapViewOfFile(v);
-            NXLOG_E(kTag, "heap_alias: view landed at %p, not %llx", v, static_cast<unsigned long long>(at));
-            return 0;
-        }
-        g_aliases.emplace(at, Alias{size, offset});
+        g_aliases.emplace(at, Alias{size, offset, true});
         g_alias_used[at] = size;
         NXLOG_I(kTag, "heap alias: section %llx (+%llx) at %llx", static_cast<unsigned long long>(offset),
                 static_cast<unsigned long long>(size), static_cast<unsigned long long>(at));
@@ -923,17 +1379,31 @@ uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
     for (int tries = 0; tries < kAliasTries; tries++) {
         cand = find_free_alias(cand, size);
         if (!cand) break;
-        void* v = MapViewOfFileEx(g_section, access, off_hi, off_lo, static_cast<SIZE_T>(size), reinterpret_cast<void*>(cand));
-        if (v && reinterpret_cast<uint64_t>(v) == cand) {
-            g_aliases.emplace(cand, Alias{size, offset});
+        const int mapped = map_placeholder_view(cand, size, offset, view_prot);
+        if (mapped > 0) {
+            g_aliases.emplace(cand, Alias{size, offset, true});
             g_alias_used[cand] = size;
             NXLOG_I(kTag, "heap alias: section %llx (+%llx) at %llx", static_cast<unsigned long long>(offset),
                     static_cast<unsigned long long>(size), static_cast<unsigned long long>(cand));
             return cand;
         }
-        if (v) UnmapViewOfFile(v);
-        NXLOG_W(kTag, "heap_alias: %llx is taken (error %lu): marking it unusable",
-                static_cast<unsigned long long>(cand), static_cast<unsigned long>(GetLastError()));
+        if (mapped == 0) {
+            {
+                std::lock_guard al(g_alias_base_mu);
+                release_legacy_guard_locked();
+            }
+            void* v = MapViewOfFileEx(g_section, access, off_hi, off_lo, static_cast<SIZE_T>(size), reinterpret_cast<void*>(cand));
+            if (v && reinterpret_cast<uint64_t>(v) == cand) {
+                g_aliases.emplace(cand, Alias{size, offset, false});
+                g_alias_used[cand] = size;
+                NXLOG_I(kTag, "heap alias: section %llx (+%llx) at %llx", static_cast<unsigned long long>(offset),
+                        static_cast<unsigned long long>(size), static_cast<unsigned long long>(cand));
+                return cand;
+            }
+            if (v) UnmapViewOfFile(v);
+        }
+        NXLOG_W(kTag, "heap_alias: %llx is taken (error %lu): marking it unusable", static_cast<unsigned long long>(cand),
+                static_cast<unsigned long>(GetLastError()));
         g_alias_used[cand] = size;  // refused by the kernel: never offer it again
     }
     NXLOG_E(kTag, "heap_alias: no free range for %llx bytes in the alias region", static_cast<unsigned long long>(size));
@@ -957,7 +1427,23 @@ bool heap_alias_unmap(uint64_t view_addr) {
         NXLOG_W(kTag, "heap_alias_unmap: %llx is not an alias view", static_cast<unsigned long long>(view_addr));
         return false;
     }
-    if (!UnmapViewOfFile(reinterpret_cast<void*>(view_addr))) {
+    if (it->second.placeholder) {
+        std::lock_guard al(g_alias_base_mu);
+        if (g_alias_ph_base != 0) {
+            const AliasApi& api = alias_api();
+            if (!api.have_placeholders ||
+                !api.unmap_view_of_file2(GetCurrentProcess(), reinterpret_cast<void*>(view_addr), MEM_PRESERVE_PLACEHOLDER)) {
+                NXLOG_E(kTag, "heap_alias_unmap %llx: UnmapViewOfFile2 failed, error %lu",
+                        static_cast<unsigned long long>(view_addr), static_cast<unsigned long>(GetLastError()));
+                return false;
+            }
+            return_placeholder_locked(view_addr, it->second.size);
+        } else if (!UnmapViewOfFile(reinterpret_cast<void*>(view_addr))) {
+            NXLOG_E(kTag, "heap_alias_unmap %llx: UnmapViewOfFile failed, error %lu",
+                    static_cast<unsigned long long>(view_addr), static_cast<unsigned long>(GetLastError()));
+            return false;
+        }
+    } else if (!UnmapViewOfFile(reinterpret_cast<void*>(view_addr))) {
         NXLOG_E(kTag, "heap_alias_unmap %llx: UnmapViewOfFile failed, error %lu",
                 static_cast<unsigned long long>(view_addr), static_cast<unsigned long>(GetLastError()));
         return false;
