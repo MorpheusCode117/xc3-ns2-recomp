@@ -106,6 +106,30 @@ void teardown() {
     mem::shutdown();
 }
 
+// Host page state at addr (0 when VirtualQuery fails).
+DWORD host_state(uint64_t addr) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) != sizeof mbi) return 0;
+    return mbi.State;
+}
+
+// True when a foreign VirtualAlloc(MEM_RESERVE) at addr is refused because the range already belongs to us.
+bool reserved_from_others(uint64_t addr) {
+    void* p = VirtualAlloc(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(kPg), MEM_RESERVE, PAGE_NOACCESS);
+    if (!p) return true;
+    VirtualFree(p, 0, MEM_RELEASE);
+    return false;
+}
+
+// Runs a cleanup callback on scope exit, so tests still clean up when a check fails or a test returns early.
+template <class F>
+struct ScopeExit {
+    F fn;
+    ~ScopeExit() { fn(); }
+};
+template <class F>
+ScopeExit<F> on_scope_exit(F fn) { return ScopeExit<F>{fn}; }
+
 }  // namespace
 
 NXTEST(heap_is_zero_before_first_set) {
@@ -467,4 +491,157 @@ NXTEST(svc_call_count_counts_memory_calls) {
     CHECK_EQ(svc(0x01, 0, 4 * kMiB).rc, 0u);
     CHECK_EQ(nxrt::svc_call_count(0x01) - before, 2ull);
     teardown();
+}
+
+NXTEST(map_physical_memory_preserves_surrounding_alias_placeholders_and_restores_on_unmap) {
+    setup();
+    auto cleanup = on_scope_exit([] { teardown(); });
+    const uint64_t base = mem::alias_base();
+    CHECK(base != 0);
+    // A refused MapPhysicalMemory (outside the map region) must leave the alias placeholder window intact.
+    CHECK_EQ(svc(0x2C, mem::kHeapBase, kPg).rc, kRcD401);
+    CHECK_EQ(host_state(base), static_cast<DWORD>(MEM_RESERVE));
+
+    const uint64_t addr = base + 0x40000;
+    const uint64_t size = 0x2000;
+    Call r = svc(0x2C, addr, size);
+    CHECK_EQ(r.rc, 0u);
+    if (r.rc == 0) {
+        word_at(addr)[0] = 0x5A170001u;
+        word_at(addr + kPg)[0] = 0x5A170002u;
+        CHECK_EQ(word_at(addr)[0], 0x5A170001u);
+        CHECK_EQ(word_at(addr + kPg)[0], 0x5A170002u);
+    }
+    const uint64_t neighbors[] = {base + 0x30000, base + 0x50000, base + 0x1000000};
+    for (uint64_t n : neighbors) {
+        CHECK_EQ(host_state(n), static_cast<DWORD>(MEM_RESERVE));
+        CHECK(reserved_from_others(n));
+    }
+
+    CHECK_EQ(svc(0x2D, addr, size).rc, 0u);
+    CHECK_EQ(host_state(addr), static_cast<DWORD>(MEM_RESERVE));
+    CHECK(reserved_from_others(addr));
+
+    r = svc(0x2C, addr, size);  // the range maps again, fresh pages read as zero
+    CHECK_EQ(r.rc, 0u);
+    if (r.rc == 0) {
+        CHECK_EQ(word_at(addr)[0], 0u);
+        CHECK_EQ(word_at(addr + kPg)[0], 0u);
+    }
+    CHECK_EQ(svc(0x2D, addr, size).rc, 0u);
+}
+
+NXTEST(map_physical_memory_large_deferred_unmap_restores_placeholders) {
+    setup();
+    auto cleanup = on_scope_exit([] { teardown(); });
+    const uint64_t base = mem::alias_base();
+    CHECK(base != 0);
+    const uint64_t addr = base + 0x800000;   // 8 MiB aligned
+    const uint64_t size = 8 * kMiB;          // >= 4 MiB: UnmapPhysicalMemory defers the host releases
+    Call r = svc(0x2C, addr, size);
+    CHECK_EQ(r.rc, 0u);
+    if (r.rc == 0) {
+        *word_at(addr + 0x1000) = 0xDEFE5501u;
+        *word_at(addr + size - kPg) = 0xDEFE5502u;
+        CHECK_EQ(*word_at(addr + 0x1000), 0xDEFE5501u);
+    }
+
+    CHECK_EQ(svc(0x2D, addr, size).rc, 0u);
+    CHECK_EQ(query(addr).type, kTypeFree);
+    const uint64_t below = addr - 0x10000, above = addr + size + 0x10000;
+    CHECK_EQ(host_state(below), static_cast<DWORD>(MEM_RESERVE));
+    CHECK_EQ(host_state(above), static_cast<DWORD>(MEM_RESERVE));
+    CHECK(reserved_from_others(below));
+    CHECK(reserved_from_others(above));
+
+    // Mapping the range again waits for the deferred releases; the restored placeholders are carved for it.
+    r = svc(0x2C, addr, size);
+    CHECK_EQ(r.rc, 0u);
+    if (r.rc == 0) {
+        CHECK_EQ(*word_at(addr + 0x1000), 0u);
+        CHECK_EQ(*word_at(addr + size - kPg), 0u);
+    }
+    CHECK_EQ(host_state(below), static_cast<DWORD>(MEM_RESERVE));
+    CHECK_EQ(host_state(above), static_cast<DWORD>(MEM_RESERVE));
+    CHECK(reserved_from_others(below));
+    CHECK(reserved_from_others(above));
+
+    // A small map after another deferred unmap waits for it, then its unmap restores the placeholder again.
+    CHECK_EQ(svc(0x2D, addr, size).rc, 0u);
+    r = svc(0x2C, addr, kPg);
+    CHECK_EQ(r.rc, 0u);
+    if (r.rc == 0) CHECK_EQ(*word_at(addr), 0u);
+    CHECK_EQ(svc(0x2D, addr, kPg).rc, 0u);
+    CHECK_EQ(host_state(addr), static_cast<DWORD>(MEM_RESERVE));
+    CHECK(reserved_from_others(addr));
+    CHECK_EQ(host_state(below), static_cast<DWORD>(MEM_RESERVE));
+    CHECK_EQ(host_state(above), static_cast<DWORD>(MEM_RESERVE));
+}
+
+NXTEST(map_physical_memory_works_when_preferred_alias_range_is_occupied) {
+    nxrt::svc_memory_reset_for_tests();
+    mem::shutdown();
+    auto cleanup = on_scope_exit([] { teardown(); });
+    void* blocker = VirtualAlloc(reinterpret_cast<void*>(mem::kAliasBase), static_cast<SIZE_T>(mem::kAliasSize), MEM_RESERVE, PAGE_NOACCESS);
+    auto blocker_cleanup = on_scope_exit([blocker] {
+        if (blocker) VirtualFree(blocker, 0, MEM_RELEASE);
+    });
+    CHECK_EQ(reinterpret_cast<uint64_t>(blocker), mem::kAliasBase);
+    if (blocker && reinterpret_cast<uint64_t>(blocker) == mem::kAliasBase) {
+        CHECK(mem::init());
+        const uint64_t fb = mem::alias_base();
+        CHECK(fb != 0);
+        CHECK(fb != mem::kAliasBase);
+        nxrt::svc_init();
+        kernel::handles_reset();
+        if (fb != 0 && fb != mem::kAliasBase) {
+            const uint64_t addr = fb + 0x40000;
+            Call r = svc(0x2C, addr, 0x2000);
+            CHECK_EQ(r.rc, 0u);
+            if (r.rc == 0) {
+                word_at(addr)[0] = 0x0CC1A11Au;
+                CHECK_EQ(word_at(addr)[0], 0x0CC1A11Au);
+            }
+            CHECK_EQ(host_state(fb + 0x30000), static_cast<DWORD>(MEM_RESERVE));
+            CHECK_EQ(host_state(fb + 0x50000), static_cast<DWORD>(MEM_RESERVE));
+            CHECK(reserved_from_others(fb + 0x30000));
+            CHECK(reserved_from_others(fb + 0x50000));
+            CHECK_EQ(svc(0x2D, addr, 0x2000).rc, 0u);
+            CHECK_EQ(host_state(addr), static_cast<DWORD>(MEM_RESERVE));
+            CHECK(reserved_from_others(addr));
+        }
+    }
+}
+
+NXTEST(map_shared_memory_preserves_and_restores_alias_placeholders) {
+    setup();
+    auto cleanup = on_scope_exit([] { teardown(); });
+    const uint64_t base = mem::alias_base();
+    CHECK(base != 0);
+    Call r = svc(0x50, 0, 0x2000, 3, 3);  // x1 size, w2 owner perm, w3 remote perm
+    CHECK_EQ(r.rc, 0u);
+    const uint32_t h = static_cast<uint32_t>(r.x1);
+    CHECK(h != 0);
+    auto s = kernel::handle_as<kernel::KSharedMemory>(h);
+    CHECK(s != nullptr);
+    if (!s) return;  // the scope guard still runs teardown()
+    uint32_t* host = reinterpret_cast<uint32_t*>(s->host);
+    host[0] = 0xCAFE0001u;
+    const uint64_t addr = base + 0x80000;
+    const uint64_t size = 0x2000;
+    r = svc(0x13, h, addr, size, 3);
+    CHECK_EQ(r.rc, 0u);
+    if (r.rc == 0) CHECK_EQ(word_at(addr)[0], 0xCAFE0001u);
+    CHECK_EQ(host_state(addr - 0x10000), static_cast<DWORD>(MEM_RESERVE));
+    CHECK_EQ(host_state(addr + 0x10000), static_cast<DWORD>(MEM_RESERVE));
+    CHECK(reserved_from_others(addr - 0x10000));
+    CHECK(reserved_from_others(addr + 0x10000));
+
+    r = svc(0x14, h, addr, size);
+    CHECK_EQ(r.rc, 0u);
+    CHECK_EQ(touch(addr, false), 0);
+    CHECK_EQ(host_state(addr), static_cast<DWORD>(MEM_RESERVE));
+    CHECK(reserved_from_others(addr));
+    CHECK_EQ(host_state(addr - 0x10000), static_cast<DWORD>(MEM_RESERVE));
+    CHECK_EQ(host_state(addr + 0x10000), static_cast<DWORD>(MEM_RESERVE));
 }

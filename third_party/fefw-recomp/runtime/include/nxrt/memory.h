@@ -27,8 +27,18 @@ constexpr uint64_t kHeapMax = 0x300000000ull;       // 12 GiB for the heap view 
 // 0x6000000000 because 128 GiB from there would run into the main image at 0x7100000000.
 constexpr uint64_t kAliasBase = 0x2000000000ull;
 constexpr uint64_t kAliasSize = 0x2000000000ull;    // 128 GiB: [0x2000000000, 0x4000000000)
-uint64_t alias_base();   // kAliasBase when host-free, else a host-free 128 GiB aligned window in [0x0800000000, kMainBase)
-void release_alias_guard();   // drop init()'s placeholder guard so alias granules/views can map MEM_FREE host pages
+// init()'s alias window: kAliasBase when reserved there, else a host-free 128 GiB aligned window in [0x0800000000, kMainBase);
+// 0 when reserve_regions was off (lazily selected) and no free 128 GiB window exists.
+uint64_t alias_base();
+// Release init()'s alias window reservation (the placeholder window and its free placeholders, or the legacy MEM_RESERVE guard).
+void release_alias_guard();
+// True when every host byte of [addr, addr+size) is free: a free placeholder inside the alias window, or MEM_FREE outside it.
+bool alias_range_free(uint64_t addr, uint64_t size);
+// Reserve [addr, addr+size) at exactly addr (placeholder-backed inside the alias window, plain VirtualAlloc outside); `prot`
+// is a PAGE_* constant. Returns the address or nullptr; write_watch adds MEM_WRITE_WATCH to the reservation.
+void* alias_reserve(uint64_t addr, uint64_t size, bool write_watch, uint32_t prot);
+// Release a reservation made by alias_reserve (placeholder mode restores/coalesces the placeholder, legacy mode MEM_RELEASE).
+bool alias_release(uint64_t addr, uint64_t size);
 constexpr uint64_t kStackBase = 0x7C00000000ull;    // guest thread stacks handed out by the runtime
 constexpr uint64_t kStackSize = 0x100000000ull;
 constexpr uint64_t kKernelBase = 0x7E00000000ull;   // TLS regions, main-thread stack, kernel-owned memory

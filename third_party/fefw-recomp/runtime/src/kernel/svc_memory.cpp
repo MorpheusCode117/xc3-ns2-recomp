@@ -36,6 +36,7 @@ constexpr uint64_t kHeapGranule = 0x200000;        // SetHeapSize: size must be 
 constexpr uint64_t kHeapOverhead = 0x4000000;       // same overhead GetInfo(UsedMemorySize) adds to the heap
 constexpr uint64_t kMaxHeapSvc = 0x100000000ull;   // SetHeapSize: larger than 4 GiB is refused
 constexpr uint64_t kPageMask = mem::kPage - 1;
+constexpr uint64_t kGranule = mem::kAllocGranularity;
 constexpr uint32_t kPermR = 1;                     // svc permission bits, same as mem::vm_set perm bits (bit0 R, bit1 W)
 constexpr uint32_t kPermRW = 3;
 
@@ -120,18 +121,22 @@ constexpr uint64_t kMapRegionBase = 0x0008000000ull, kMapRegionSize = 0x7FF80000
 // The guest layout owns [kMainBase, kKernelBase + kKernelSize) (images, HLE thunks, heap view, stacks, kernel region): only the alias
 // region of that span and everything below the main image is open for map calls.
 bool in_map_region(uint64_t addr, uint64_t size) {
-    // Drop init()'s placeholder alias guard before any host view or MapPhysicalMemory granule checks MEM_FREE.
-    mem::release_alias_guard();
     // The HLE thunk slots are placeholders that are never mapped, so a map call must not take them (VirtualAlloc would succeed).
     if (within(addr, size, mem::kHleBase, mem::kHleSize)) return false;
     // Everything from the ASLR region up to the SDK modules is open, not only what lies below the main image: the retail 3.0.1
     // sdk asks for MapSharedMemory at a randomly picked address and picked 0x7455cb0000, in the gap between main's image and the
     // SDK base (HANDOVER 90). alias_alloc() still refuses anything the host already has mapped (the images, the heap view, the
     // stacks, the kernel region), so the guard that matters stays.
-    return within(addr, size, kMapRegionBase, mem::kSdkBase - kMapRegionBase) || within(addr, size, mem::alias_base(), mem::kAliasSize);
+    const uint64_t ab = mem::alias_base();
+    return within(addr, size, kMapRegionBase, mem::kSdkBase - kMapRegionBase) ||
+           (ab != 0 && within(addr, size, ab, mem::kAliasSize));
 }
 
-std::map<uint64_t, uint64_t> g_reserve_base;   // window address -> base of its host reservation (differs when addr is not 64 KiB aligned)
+struct ReserveRec {
+    uint64_t base;   // 64 KiB-aligned host reservation base (differs when addr is not 64 KiB aligned)
+    uint64_t size;   // size of the host reservation
+};
+std::map<uint64_t, ReserveRec> g_reserve_base;   // window address -> host reservation behind it
 
 // ---- gauges (include/nxrt/gauge.h): every callback takes g_mu, the lock of the state it reads ----
 // Removes its gauge when the file's statics are torn down (declared after the containers above, so it goes first).
@@ -192,7 +197,7 @@ void release_thread() {
             g_rel_busy = true;
         }
         for (uint64_t g : batch)
-            if (!VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE))
+            if (!mem::alias_release(g, kGranule))
                 NXLOG_E(kTag, "UnmapPhysicalMemory: releasing %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
         batch.clear();
     }
@@ -218,27 +223,27 @@ bool alias_alloc(uint64_t addr, uint64_t size) {
     const uint64_t base = addr & ~(mem::kAllocGranularity - 1);
     const uint64_t end = (addr + size + mem::kAllocGranularity - 1) & ~(mem::kAllocGranularity - 1);
     release_wait();   // a granule unmapped just before may still be reserved
-    void* p = VirtualAlloc(reinterpret_cast<void*>(base), static_cast<SIZE_T>(end - base), MEM_RESERVE, PAGE_READWRITE);
-    if (!p) return false;
-    if (reinterpret_cast<uint64_t>(p) != base ||
-        !VirtualAlloc(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size), MEM_COMMIT, PAGE_READWRITE)) {
-        VirtualFree(p, 0, MEM_RELEASE);
+    if (!mem::alias_reserve(base, end - base, false, PAGE_READWRITE)) return false;
+    if (!VirtualAlloc(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size), MEM_COMMIT, PAGE_READWRITE)) {
+        mem::alias_release(base, end - base);
         return false;
     }
-    g_reserve_base[addr] = base;
+    g_reserve_base[addr] = ReserveRec{base, end - base};
     return true;
 }
 
 // Releases a window made by alias_alloc (its base address, whole allocation).
 void alias_free(uint64_t addr) {
     uint64_t base = addr;
+    uint64_t size = mem::kAllocGranularity;
     auto it = g_reserve_base.find(addr);
     if (it != g_reserve_base.end()) {
-        base = it->second;
+        base = it->second.base;
+        size = it->second.size;
         g_reserve_base.erase(it);
     }
-    if (!VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE)) {
-        NXLOG_E(kTag, "VirtualFree(%llx) failed, error %lu", U(base), static_cast<unsigned long>(GetLastError()));
+    if (!mem::alias_release(base, size)) {
+        NXLOG_E(kTag, "alias_free(%llx, +%llx) failed, error %lu", U(base), U(size), static_cast<unsigned long>(GetLastError()));
     }
 }
 
@@ -398,7 +403,8 @@ void map_memory(::Ctx* c) {
     // The source is heap memory, a module's .data/.bss (CodeData) or - retail 3.0.1 - memory VAMM handed out in the alias region:
     // the game maps its thread stacks out of the region nn::os::AllocateAddressRegion gave it, not out of the heap
     // (MapMemory(0x7c8b9a4000, 0x30c1340000, 0x40000) refused with 0xD401, HANDOVER 90).
-    const bool src_vamm = within(src, size, mem::alias_base(), mem::kAliasSize);
+    const uint64_t ab = mem::alias_base();
+    const bool src_vamm = ab != 0 && within(src, size, ab, mem::kAliasSize);
     if (!in_stack(dst, size) || !(in_heap(src, size, heap_now()) || src_code_data || src_vamm) || !mem::is_mapped(src, size)) {
         fail(c, "MapMemory (range)", kernel::kInvalidMemoryState, dst, src, size);
         return;
@@ -713,7 +719,6 @@ uint64_t physical_limit() {
     // 1.6 GB mapping fail and the game abort in ThreadManagerImplByHorizon::GetThreadAvailableCoreMask (HANDOVER 90).
     return svc_total_memory();
 }
-constexpr uint64_t kGranule = mem::kAllocGranularity;
 constexpr uint64_t kGranulePages = kGranule / mem::kPage;
 static_assert(kGranulePages == 16, "the page mask of a granule is 16 bits");
 
@@ -724,9 +729,7 @@ uint16_t page_bits(uint64_t g, uint64_t lo, uint64_t hi) {   // the pages of gra
     return static_cast<uint16_t>(((1u << n) - 1u) << first);
 }
 bool granule_free(uint64_t g) {   // nothing of the host's (or another window's) in the granule
-    MEMORY_BASIC_INFORMATION mi{};
-    if (!VirtualQuery(reinterpret_cast<void*>(g), &mi, sizeof mi)) return false;
-    return mi.State == MEM_FREE && reinterpret_cast<uint64_t>(mi.BaseAddress) + mi.RegionSize >= g + kGranule;
+    return mem::alias_range_free(g, kGranule);
 }
 GaugeHook gauge_physical_bytes("mem.physical_bytes", [] {   // MapPhysicalMemory pages mapped now
     std::lock_guard lk(g_mu);
@@ -809,7 +812,7 @@ void map_physical_memory(::Ctx* c) {
         if (it == g_phys.end()) {
             // MEM_WRITE_WATCH: the write tracker reads which pages the CPU wrote (GetWriteWatch) instead of making them read-only; a
             // protection change under a live GPU import of these pages hung the NVIDIA GPU once the CPU and GPU overlapped (write_watch.cpp)
-            if (VirtualAlloc(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) != reinterpret_cast<void*>(g)) {
+            if (!mem::alias_reserve(g, kGranule, true, PAGE_READWRITE)) {
                 NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
                 svc_ret(c, kernel::kOutOfMemory);
                 return;
@@ -878,7 +881,7 @@ void unmap_physical_memory(::Ctx* c) {
         g_phys_pages -= static_cast<uint64_t>(std::popcount(drop));
         if (it->second == 0) {
             if (defer) release_later(g);   // the host reservation goes on the release thread
-            else VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
+            else mem::alias_release(g, kGranule);
             mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
             g_phys.erase(it);
             continue;
@@ -965,7 +968,7 @@ void svc_memory_reset_for_tests() {
     std::lock_guard lk(g_mu);
     for (auto& kv : g_windows) alias_free(kv.first);
     g_windows.clear();
-    for (auto& kv : g_phys) VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
+    for (auto& kv : g_phys) mem::alias_release(kv.first, kGranule);
     g_phys.clear();
     g_phys_pages = 0;
     g_maps.clear();
