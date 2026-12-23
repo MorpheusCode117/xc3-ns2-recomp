@@ -147,4 +147,9 @@ void encode_scrgb(const float lin709[3], const HdrOut& o, float out[3]) {
     }
 }
 
+bool hdr_auto_adapter_matches(bool display_luid_valid, uint64_t display_luid,
+                              bool device_luid_valid, uint64_t device_luid) {
+    return !(display_luid_valid && device_luid_valid && display_luid != device_luid);
+}
+
 }  // namespace nxrt::extras

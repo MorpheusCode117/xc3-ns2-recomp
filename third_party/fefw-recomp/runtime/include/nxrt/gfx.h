@@ -185,6 +185,8 @@ public:
     const std::vector<GpuInfo>& gpus() const { return gpus_; }
     const GpuInfo& gpu() const { return gpus_[gpu_index_]; }       // the one in use
     bool gpu_override_matched() const { return gpu_override_matched_; }
+    bool device_luid_valid() const { return device_luid_valid_; }
+    uint64_t device_luid() const { return device_luid_; }
     float timestamp_period_ns() const { return props_.limits.timestampPeriod; }
     bool timestamps_supported() const { return timestamp_valid_bits_ > 0; }
 
@@ -247,6 +249,8 @@ private:
     VkPhysicalDeviceProperties props_ = {};
     DeviceFeatures features_;
     DeviceLimitsExt limits_;
+    bool device_luid_valid_ = false;
+    uint64_t device_luid_ = 0;
     std::vector<GpuInfo> gpus_;
     size_t gpu_index_ = 0;
     bool gpu_override_matched_ = true;

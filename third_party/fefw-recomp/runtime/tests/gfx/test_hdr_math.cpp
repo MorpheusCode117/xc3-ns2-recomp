@@ -212,3 +212,11 @@ NXTEST(encode_hdr10_and_scrgb_clamps_and_scales) {
     hdr::encode_scrgb(hundred, o, out);                                  // capped at 1000 / 80
     for (int c = 0; c < 3; ++c) CHECK(std::fabs(out[c] - 12.5f) < 1e-4f);
 }
+
+NXTEST(hdr_auto_adapter_matches_gates_only_known_mismatches) {
+    CHECK(hdr::hdr_auto_adapter_matches(true, 0x1111ULL, true, 0x1111ULL));
+    CHECK(!hdr::hdr_auto_adapter_matches(true, 0x1111ULL, true, 0x2222ULL));
+    CHECK(hdr::hdr_auto_adapter_matches(false, 0, true, 0x2222ULL));
+    CHECK(hdr::hdr_auto_adapter_matches(true, 0x1111ULL, false, 0));
+    CHECK(hdr::hdr_auto_adapter_matches(false, 0, false, 0));
+}

@@ -56,3 +56,12 @@ NXTEST(repeated_queries_leak_no_handles) {
                 static_cast<unsigned long>(after), grown);
     CHECK_MSG(grown < 20, "handle count grew by 20 or more over 50 queries");
 }
+
+NXTEST(default_info_and_adapter_luid) {
+    extras::DisplayHdrInfo fresh;
+    CHECK(!fresh.adapter_luid_valid);
+    CHECK(fresh.adapter_luid == 0);
+    extras::DisplayHdrInfo i;
+    extras::query_display_hdr(nullptr, &i);
+    if (i.valid && i.adapter_luid_valid) CHECK(i.adapter_luid != 0);
+}

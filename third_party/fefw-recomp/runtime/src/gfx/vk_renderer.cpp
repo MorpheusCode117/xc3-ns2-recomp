@@ -343,6 +343,14 @@ struct Renderer::Impl {
                 if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but Windows does not report HDR on for this monitor (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
                 o10 = osc = false;
             }
+            if (!headless && mode == extras::HdrMode::Auto && (o10 || osc) &&
+                !extras::hdr_auto_adapter_matches(di.adapter_luid_valid, di.adapter_luid, dev->device_luid_valid(), dev->device_luid())) {
+                NXLOG_I(kTag,
+                        "HDR: display %s is driven by adapter LUID %016llx but Vulkan chose device LUID %016llx: SDR output in auto mode (set [hdr] mode = on to force HDR)",
+                        di.monitor, static_cast<unsigned long long>(di.adapter_luid),
+                        static_cast<unsigned long long>(dev->device_luid()));
+                o10 = osc = false;
+            }
             const bool pick10 = es.hdr.format == extras::HdrFormat::Hdr10 ? o10 : es.hdr.format == extras::HdrFormat::ScRgb ? false : o10;
             const bool pickSc = es.hdr.format == extras::HdrFormat::ScRgb ? osc : es.hdr.format == extras::HdrFormat::Hdr10 ? false : (!o10 && osc);
             offer10 = o10;
