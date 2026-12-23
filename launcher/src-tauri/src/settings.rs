@@ -212,13 +212,6 @@ pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
         ini.set("system", "language", "auto");
         changed = true;
     }
-    if new {
-        // Portable baseline additions for launcher-created ini when setup has not written nxrt.ini yet.
-        ini.set("log", "path", "nxrt.log");
-        ini.set("gfx", "window_width", "1920");
-        ini.set("gfx", "window_height", "1080");
-        ini.set("hdr", "mode", "auto");
-    }
     if changed {
         write_atomic(&path, &ini.to_text())?;
     }
@@ -300,14 +293,41 @@ mod tests {
         let ini = load(&game.join(GAME_INI)).unwrap();
         assert_eq!(ini.get("am", "operation_mode").as_deref(), Some("docked"));
         assert_eq!(ini.get("am", "resolution").as_deref(), Some("1920x1080"));
-        assert_eq!(ini.get("gfx", "window_width").as_deref(), Some("1920"));
-        assert_eq!(ini.get("gfx", "window_height").as_deref(), Some("1080"));
+        assert_eq!(ini.get("log", "path"), None);
+        assert_eq!(ini.get("gfx", "window_width"), None);
+        assert_eq!(ini.get("gfx", "window_height"), None);
+        assert_eq!(ini.get("hdr", "mode"), None);
         assert_eq!(ini.get("dlss", "upscaler").as_deref(), Some("taau"));
         assert_eq!(ini.get("dlss", "frame_gen").as_deref(), Some("0"));
         assert_eq!(ini.get("upscale", "render_quality").as_deref(), Some("native"));
         assert_eq!(ini.get("upscale", "lock_render_size").as_deref(), Some("1"));
         assert_eq!(ini.get("xc3", "fps").as_deref(), Some("60"));
         assert_eq!(ini.get("system", "language").as_deref(), Some("auto"));
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn ensure_play_paths_preserves_existing_user_keys() {
+        let repo = tmp("keep-repo");
+        let game = tmp("keep-game");
+        fs::write(
+            game.join(GAME_INI),
+            "[hdr]\nmode = off\n[gfx]\nwindow_width = 2560\nwindow_height = 1440\n",
+        )
+        .unwrap();
+        let p = paths_with(&repo, &game);
+        ensure_play_paths(&game, &p).unwrap();
+        let ini = load(&game.join(GAME_INI)).unwrap();
+        assert_eq!(ini.get("hdr", "mode").as_deref(), Some("off"));
+        assert_eq!(ini.get("gfx", "window_width").as_deref(), Some("2560"));
+        assert_eq!(ini.get("gfx", "window_height").as_deref(), Some("1440"));
+        assert!(ini.get("fs", "exefs").is_some_and(|v| !v.is_empty()));
+        assert!(ini.get("nvn", "shader_cache").is_some_and(|v| !v.is_empty()));
+        assert_eq!(ini.get("fs", "save_dir").as_deref(), Some("save"));
+        assert_eq!(ini.get("system", "language").as_deref(), Some("auto"));
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&game);
     }
 
     #[test]
