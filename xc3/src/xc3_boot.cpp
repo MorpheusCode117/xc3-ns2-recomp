@@ -14,8 +14,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <numbers>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +30,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/fiber.h"
 #include "nxrt/frame_limiter.h"
+#include "nxrt/framewarp.h"
 #include "nxrt/gauge.h"
 #include "nxrt/hooks.h"
 #include "nxrt/input.h"
@@ -45,14 +48,18 @@
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/nvn.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/overlay.h"
 #include "nxrt/platform.h"
 #include "nxrt/play.h"
+#include "nxrt/services.h"
 
+#include <filesystem>
 #include <memory>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -293,11 +300,8 @@ static uint32_t g_main_handle = 0;   // set after main_thread_adopt; the SDK boo
 
 constexpr uint64_t kMainBase = 0x7100000000ull;
 
-// XC1 DE port. Every `main`-relative address in this file (main+0x...) was found in Xenoblade Chronicles: Definitive Edition's main
-// (build id 8BEF68ED...). XC1 DE's main is a different binary (BB7B2F62...), so those addresses point at unrelated code
-// there. They are therefore NOT armed unless XC3_ARM_XC3_MAIN_SITES is set, which is only meaningful for an A/B
-// experiment or once the addresses have been re-found for XC1 DE. sdk and rtld hooks stay armed: their build ids are
-// identical to XC3's.
+// The `main` addresses behind this switch belong to other game builds than 3.0.0 (build id D93B70BC...): there they point at unrelated code.
+// Hooks for 3.0.0 check their own instruction words and need no switch.
 static bool xc3_main_sites_enabled() {
     static const bool on = std::getenv("XC3_ARM_XC3_MAIN_SITES") != nullptr;
     return on;
@@ -975,6 +979,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     }
     const uint64_t b_all = kb | pb;
     const int sx = kx ? kx : px, sy = ky ? ky : py, rx = klx ? klx : prx, ry = kly ? kly : pry;
+    // Frame Warp turns with the stick the game gets: none while the F1 page or the picker has the input
+    const float stick_x = menu_blocked ? 0.0f : static_cast<float>(rx) / 32767.0f;
+    const float stick_y = menu_blocked ? 0.0f : static_cast<float>(ry) / 32767.0f;
+    nxrt::extras::framewarp_note_stick(stick_x, stick_y);
     // Gamepad chords for 3D Navigation (Minus+Plus stays the F1 menu), remappable in F1 > Overlay > Controller Shortcuts:
     //   [xc3] nav_pad_toggle (default ZL + L3) = toggle 3D nav mode (F3)
     //   [xc3] nav_pad_picker (default ZL + R3) = open/close 3D nav destination picker (F4)
@@ -1487,12 +1495,10 @@ static void arm_xc3_nvn_defaults() {
     static bool done = false;
     if (done) return;
     done = true;
-    // [nvn] present_ahead (HANDOVER 61): the guest used to be kept from leading the replay because it rewrote data the GPU was
-    // still reading (torn / scrambled parts of the picture). [nvn] mirror_capture gives every submission the buffer bytes of its own
-    // submit call and the GPU no longer reads guest memory live, so the guest may lead by one frame: replay and game overlap, which
-    // is what holds high frame rates. The capture needs whole-pool copies in video memory, so all three are "auto": the runtime turns
-    // the capture on when the copies' budget can hold them (a 16 GB card, not a 12 GB one, an APU or a Steam Deck), and then leads by
-    // one frame without A7's per-draw instance snapshots; otherwise all stays as it was (no lead, snapshots on). Settings the player made win.
+    // [nvn] mirror_capture gives every submission the buffer bytes of its own submit call and the GPU no longer reads guest memory live.
+    // The capture needs whole-pool copies in video memory, so it and the per-draw instance snapshots are "auto": the runtime turns the
+    // capture on when the copies' budget can hold them (a 16 GB card, not a 12 GB one, an APU or a Steam Deck), else the snapshots.
+    // [nvn] present_ahead = 0: no finished picture waits behind another one. Settings the player made win.
     NXLOG_I("xc3", "build stamp: %s media (end of stream is a separate output; the placeholder track ends with the picture)",
             XC3_BUILD_STAMP);
     {
@@ -1516,13 +1522,69 @@ static void arm_xc3_nvn_defaults() {
     }
     if (!nxrt::config_has("nvn", "mirror_capture")) nxrt::config_set("nvn", "mirror_capture", "auto");
     if (!nxrt::config_has("nvn", "snapshot_instances")) nxrt::config_set("nvn", "snapshot_instances", "auto");
-    if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "auto");
+    if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "0");
     // The effects' particle updates (vertex shaders writing storage) stay in the capture's copy: written back, their whole ranges
     // went over the CPU's next-frame words and the waterfall mist blinked (nvn_replay.cpp, [nvn] mirror_gfx_storage_writeback).
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
     if (!nxrt::config_has("nvn", "early_fragment_tests")) nxrt::config_set("nvn", "early_fragment_tests", "early");
-    NXLOG_I("xc3", "present_ahead = %s (auto = 1 while [nvn] mirror_capture is on, else 0; [nvn] present_ahead overrides this default)",
+    NXLOG_I("xc3", "present_ahead = %s (0: the game waits for each present; [nvn] present_ahead overrides this default)",
             nxrt::config_get_str("nvn", "present_ahead", "").c_str());
+    // Motion blur draws one quad per 20x20 tile of the 3D scene, sized by a 0/1 flag the geometry shader reads at the tile's centre.
+    // Scaled, the flag texture's centre falls between texels and reads 0.5: the quad shrinks under an unshrunk picture and pastes
+    // shifted strips of the scene (white L-shaped bars). Its tile textures keep their size: the 3D scene is at most 2/3 of the table.
+    if (!nxrt::config_has("gfx", "render_scale_min_width")) {
+        const int ultrawide_w = nxrt::gfx::tuning().uw_base_w.load(std::memory_order_relaxed);
+        const int table_w = ultrawide_w > 0 ? ultrawide_w : 1920;
+        const int widest_tile_texture = (table_w * 2 / 3 + 19) / 20;
+        nxrt::config_set("gfx", "render_scale_min_width", std::to_string(widest_tile_texture + 1).c_str());
+    }
+}
+
+// The game's frame limiter (main+0x1443300) reads the elapsed time (main+0x14565d0) in a loop until the frame is due. The thread waits here until
+// then, and the game's own check ends the loop.
+static nxrt::GuestFn g_read_elapsed = nullptr;
+
+static void read_elapsed_and_sleep(::Ctx* c) {
+    const bool is_limiter = c->x[30] == g_main_base + 0x14433dcull;
+    g_read_elapsed(c);
+    if (!is_limiter) return;
+    int32_t vsync_interval = 0;
+    std::memcpy(&vsync_interval, reinterpret_cast<const void*>(c->x[21]), 4);
+    const int32_t vsyncs = vsync_interval == 0 ? 2 : vsync_interval;
+    constexpr double kVsyncNs = 0.997e9 / 60.0;
+    constexpr int64_t kTimerErrorNs = 1000000;
+    const int64_t remaining = static_cast<int64_t>(kVsyncNs * vsyncs - static_cast<double>(c->v[0].f[0]) * 1e9);
+    if (remaining <= 0) return;
+    if (remaining <= kTimerErrorNs) return nxrt::kernel::pause_for(remaining);
+    nxrt::kernel::sleep_ns(remaining - kTimerErrorNs);
+}
+
+struct CodeWord { uint64_t address; uint32_t word; };
+
+static bool has_code(std::initializer_list<CodeWord> expected) {
+    for (const CodeWord& code : expected) {
+        uint32_t word = 0;
+        const bool is_mapped = nxrt::mem::is_mapped(code.address, 4);
+        if (is_mapped) std::memcpy(&word, reinterpret_cast<const void*>(code.address), 4);
+        if (word != code.word) return false;
+    }
+    return true;
+}
+
+static void arm_limiter_sleep(uint64_t main_base) {
+    if (!has_code({{main_base + 0x14433d8, 0xd63f0100u}, {main_base + 0x144337c, 0x72a7efe8u}, {main_base + 0x145660c, 0xd63f0100u}})) return;
+    g_read_elapsed = nxrt::fn_lookup(main_base + 0x14565d0ull);
+    if (!g_read_elapsed) return;
+    nxrt::fn_register(main_base + 0x14565d0ull, read_elapsed_and_sleep);
+    NXLOG_I("xc3", "the game's frame limiter sleeps instead of polling the clock");
+}
+
+// The rate the frame limiter and the display's vsync hold. The game's own limiter (main+0x1443300 on 3.0.0) stays at 60.
+static void hold_present_rate() {
+    const int64_t fps = nxrt::config_get_int("xc3", "fps", 0);
+    const double present_hz = fps > 0 ? static_cast<double>(fps) : 30.0;
+    nxrt::set_present_interval_hz(present_hz);
+    nxrt::services::viapi::set_display_vsync_hz(present_hz);
 }
 
 static void arm_frame_rate(uint64_t main_base) {
@@ -1546,8 +1608,6 @@ static void arm_frame_rate(uint64_t main_base) {
         const int64_t cutscene_fps = nxrt::config_get_int("xc3", "cutscene_fps", fps > 60 ? 60 : 0);
         NXLOG_I("xc3", "frame rate: hooked retail 3.0.1 vsync_period virtual at main+0xba1320 (target %lld fps, cutscene %lld fps, step %.2f ms)",
                 static_cast<long long>(fps), static_cast<long long>(cutscene_fps), static_cast<double>(init_step) * 1000.0);
-        nxrt::set_present_interval_hz(static_cast<double>(fps));
-        nxrt::services::viapi::set_display_vsync_hz(static_cast<double>(fps));
         const bool follow = nxrt::config_get_bool("xc3", "fps_follow", true);
         if ((!follow && cutscene_fps <= 0) || !g_frame_limiter) return;
         std::thread([main_base, fps, cutscene_fps, follow] {
@@ -1710,9 +1770,9 @@ static Xc3RenderIntent resolve_xc3_render_intent() {
             if (asp > 1.85 || asp < 1.72) {
                 double tw = static_cast<double>(g_boot_win_w);
                 double th = static_cast<double>(g_boot_win_h);
-                if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
+                if (tw > 7680.0) { th *= 7680.0 / tw; tw = 7680.0; }
                 if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
-                int32_t uw_w = std::clamp<int32_t>((static_cast<int32_t>(std::llround(tw)) + 8) & ~15, 640, 3840);
+                int32_t uw_w = std::clamp<int32_t>((static_cast<int32_t>(std::llround(tw)) + 8) & ~15, 640, 7680);
                 int32_t uw_h = std::clamp<int32_t>((static_cast<int32_t>(std::llround(th)) + 4) & ~7, 360, 2160);
                 r.ultrawide = true;
                 r.uw_base_w = uw_w;
@@ -1771,6 +1831,11 @@ static bool xc3_lock_render_size() {
 // stack) at 1x, so any output size works. Only for game version 3.0.0: the tables are checked against the values above and left alone when they differ.
 static void arm_engine_scale(uint64_t main_base) {
     if (!nxrt::config_get_bool("xc3", "engine_scale", false)) return;
+    const int ultrawide_w = nxrt::gfx::tuning().uw_base_w.load(std::memory_order_relaxed);
+    if (ultrawide_w > 0) {
+        NXLOG_W("xc3", "engine_scale: the ultrawide resolution table is in use (%d wide); its 3D sizes are left to the runtime", ultrawide_w);
+        return;
+    }
     const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(nxrt::config_get_str("upscale", "render_quality", "").c_str());
     double scene = 1.0, out = 1.0;
     int out_h = 1080;
@@ -1813,7 +1878,73 @@ static void arm_engine_scale(uint64_t main_base) {
     nxrt::gfx::tuning().engine_scene_scaled.store(true, std::memory_order_relaxed);
     NXLOG_I("xc3", "engine_scale: the game's 3D ladder is scaled by %.3f%s: top level %.0fx%.0f", scene, lock ? " and locked to its top level" : "",
             3840.0 * 0.5 * kLadder[0] * scene, 2160.0 * 0.5 * kLadder[0] * scene);
-}// True when the upscaler the runtime is actually running keeps no temporal history. Only a spatial upscaler
+}
+
+// [upscale] render_quality = native: the game's 3D scene is held at its upscaler's output size every frame (1720x720 at 3440x1440,
+// 1920x1080 at 16:9), so the runtime's one output scale makes it exactly the output size and DLSS runs as DLAA. The scale apply
+// main+0x10792b0 stores the scene scale at RTmgr+0xabc/+0xac0 against the full table size (3440x1440, 3840x2160): 0.5 is the
+// upscaler's output size (0.9 made a 3096x1296 set, which the game draws without its upscaler: a black scene; 1/3 is level 0, 1148x480).
+// Both branches get 0.5 whatever the dynamic-resolution level. The computed branch (s8/s9, the level's ladder entry times 0.5)
+// compares it with the stored one first and rebuilds the 3D set on a change, so it is set before that compare. The fixed branch's
+// compare ignores the value; its store (s0, 1.0 or 0.5) gets 0.5.
+// The upscaler's output is made by main+0x1074950 (object x19): with the upscaler on it skips the remake when the 3D size equals the
+// one it stored (b.eq at main+0x10749ac), but at boot it made an 8x8 stand-in and stored the base size (1720x720), which the 3D size
+// now equals: the stand-in stayed, DLSS refused the 8x8 output and the scene was black. The skip is taken only when the stored output
+// size (+0x38/+0x3c) is also the wanted one ([[x19+8]+0x1914/+0x1918]), as the code after it checks.
+static constexpr float kNativeSceneShare = 0.5f;
+static std::atomic<bool> g_native_scene_hit[3];
+
+static void note_native_scene_hit(int site) {
+    static const char *const kSiteNames[] = {"computed scale branch", "fixed scale branch", "upscaler output remake"};
+    if (g_native_scene_hit[site].exchange(true, std::memory_order_relaxed)) return;
+    NXLOG_I("xc3", "native_scene: the %s ran", kSiteNames[site]);
+}
+
+static void native_scene_output_remake(::Ctx* c, uint64_t, void*) {
+    if (!c->Z) return;
+    const uint64_t upscaler = c->x[19];
+    if (!nxrt::mem::is_mapped(upscaler, 0x40)) return;
+    const uint64_t renderer = *reinterpret_cast<const uint64_t*>(upscaler + 8);
+    if (!nxrt::mem::is_mapped(renderer + 0x1914, 8)) return;
+    const uint32_t *wanted = reinterpret_cast<const uint32_t*>(renderer + 0x1914);
+    const uint32_t *stored = reinterpret_cast<const uint32_t*>(upscaler + 0x38);
+    const bool same_width = stored[0] == wanted[0];
+    const bool same_height = stored[1] == wanted[1];
+    if (same_width && same_height) return;
+    c->Z = 0;
+    note_native_scene_hit(2);
+}
+
+static void arm_native_scene(uint64_t main_base) {
+    const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(nxrt::config_get_str("upscale", "render_quality", "").c_str());
+    if (!m || m->share != 1.0) return;
+    if (nxrt::gfx::tuning().engine_scene_scaled.load(std::memory_order_relaxed)) return;
+    struct Site { uint64_t off; uint32_t word; };
+    static const Site kSites[] = {{0x1079554ull, 0xbd4abe60u}, {0x10793d8ull, 0xbd4abe61u}, {0x10749acull, 0x540007e0u}};
+    for (const Site& s : kSites) {
+        uint32_t word = 0;
+        const bool mapped = nxrt::mem::is_mapped(main_base + s.off, 4);
+        if (mapped) std::memcpy(&word, reinterpret_cast<const void*>(main_base + s.off), 4);
+        if (word != s.word) {
+            NXLOG_W("xc3", "native_scene: main+%llx is not the 3.0.0 scene scale apply: the game's dynamic resolution stays on",
+                    static_cast<unsigned long long>(s.off));
+            return;
+        }
+    }
+    nxrt::hook_add_inline(main_base + 0x1079554ull, [](::Ctx* c, uint64_t, void*) {
+        c->v[8].f[0] = c->v[9].f[0] = kNativeSceneShare;
+        note_native_scene_hit(0);
+    });
+    nxrt::hook_add_inline(main_base + 0x10793d8ull, [](::Ctx* c, uint64_t, void*) {
+        c->v[0].f[0] = kNativeSceneShare;
+        note_native_scene_hit(1);
+    });
+    nxrt::hook_add_inline(main_base + 0x10749acull, native_scene_output_remake);
+    nxrt::gfx::tuning().engine_scene_share.store(1.0f, std::memory_order_relaxed);
+    NXLOG_I("xc3", "native_scene: the game's 3D scene is held at its upscaler's output size every frame (dynamic resolution off)");
+}
+
+// True when the upscaler the runtime is actually running keeps no temporal history. Only a spatial upscaler
 // needs the game's Halton(2,3) sub-pixel jitter removed: with no accumulation every frame is a resample at a
 // different sub-pixel offset, which is the wobbling moire in #94. TAAU / FSR / DLSS consume the jitter and must
 // keep it. The answer comes from the runtime's live setting (F1 hot-switches it mid-session), not from the raw
@@ -1869,6 +2000,1417 @@ static bool obj_is_main_view(uint64_t main_base, uint64_t obj) {
         if (slot0 && obj != slot0) return false;
     }
     return true;
+}
+
+template <typename T>
+static T guest_load(uint64_t address) {
+    T value;
+    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof value);
+    return value;
+}
+
+// ---- ultrawide UI fit (XC3 NS2 3.0.0) ----------------------------------------------------------------------------------------
+// The record-time approach of jmars125/xc3-recomp (MIT, runtime/nvn_api_cmd.c: ui_note_target, ui_note_cam, ui_fit, ui_rect,
+// ui_node, ui_shift), moved to this game's 3.0.0 main. Issue #7 has the addresses and how they were found.
+//
+// On a window wider than 16:9 the game's resolution table is widened (ns2_patch_resolution_table), so the 3D scene widens Hor+,
+// while the 2D UI layouts still draw onto a 16:9 clip space. Shrinking the Vulkan viewport in nvn_replay instead double-squishes
+// the 3D-tilted menus, cuts off clipping panes and gauges, leaves bright strips beside full-screen dims and races on UBO address
+// reuse. So each flat 2D UI element's clip-space transform (UBO 0: f[0], f[1], f[3]) and each clipping pane's viewport/scissor is
+// narrowed as it is recorded, on the guest thread:
+// - 3D-tilted menus (UBO 1 perspective camera, p[12..14] != 0) already use the real frame aspect and are left alone.
+// - Full-canvas fades, dims and vignettes keep the full width.
+// - Offscreen UI targets and draws inside an already narrowed clipping viewport are left alone.
+// - Each object the UI draw-list walker draws (main+0x1167ec0: a layout's groups, prompts, panels), its left-hand and right-hand items
+//   apart, moves to that screen edge as a whole when it sits clearly on that side of the 16:9 canvas ([xc3] uw_ui_edges, default on);
+//   everything else stays centred.
+// UI placed at a world position moves by the part of that shift its point has, so it stays on its target (uw_placer_entry).
+#define UW_BIND_RET   0xfb80a0ull   // x30 in nvnCommandBufferBindUniformBuffer(s) from the UI wrapper (main+0xfb7fe0)
+#define UW_BIND_LR    0x1175ae8ull  // wrapper's caller return address saved in its frame
+#define UW_CLIP_LR    0x1175474ull  // clipping pane viewport/scissor setter's return address (bl 0xfbbaa0)
+#define UW_ROOT_LR    0x1171130ull  // layout draw loop return address (main+0x1171100; list entry saved at fp+0x58)
+#define UW_FULL_WIDTH 1.9f
+#define UW_EDGE_SIDE  0.33f
+#define UW_EDGE_REACH 0.85f
+#define UW_EDGE_STAY  0.25f
+#define UW_EDGE_BAND  0.2f
+#define UW_NODE_STALE 30
+#define UW_NODE_SETTLED 60
+#define UW_SIDE_HOLD  60
+#define UW_NODE_CENTRES 64
+#define UW_NODE_MOVE  0.004f
+#define UW_MOVE_HOLD  120
+
+static unsigned g_uw_w = 0, g_uw_h = 0;
+static float g_uw_k = 1.0f;
+static bool g_uw_edges = true;
+static int g_uw_trace = 0;
+
+static thread_local int t_ui_on_output = 0;
+static thread_local int t_ui_in_rect = 0;
+static thread_local uint64_t t_ui_cam = 0;
+static thread_local uint32_t t_ui_frame = 0;
+
+static bool uw_stack_ok(uint64_t sp, uint64_t a, uint64_t len) {
+    static thread_local uint64_t lo = 0, hi = 0;
+    if (sp < lo || sp >= hi) {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery(reinterpret_cast<void *>(sp), &mi, sizeof mi) || mi.State != MEM_COMMIT) { lo = hi = 0; return false; }
+        lo = reinterpret_cast<uint64_t>(mi.BaseAddress);
+        hi = lo + mi.RegionSize;
+    }
+    return a >= sp && a >= lo && a + len <= hi;
+}
+
+static uint64_t uw_frame_lr(uint64_t sp, uint64_t fp) {
+    if (!fp || (fp & 7) || !uw_stack_ok(sp, fp, 16)) return 0;
+    return *reinterpret_cast<const uint64_t *>(fp + 8);
+}
+
+static uint64_t uw_node(const ::Ctx *c) {
+    const uint64_t sp = c->x[31], root_lr = g_main_base + UW_ROOT_LR;
+    uint64_t fp = c->x[29];
+    for (int d = 0; d < 32 && fp; ++d) {
+        if ((fp & 7) || !uw_stack_ok(sp, fp, 0x60)) return 0;
+        const uint64_t *f = reinterpret_cast<const uint64_t *>(fp);
+        if (f[1] == root_lr) return f[11];   // caller's x19 (layout list entry) saved at fp + 0x58
+        if (f[0] <= fp) return 0;
+        fp = f[0];
+    }
+    return 0;
+}
+
+// The UI draw-list walker (main+0x1167ec0) draws one layout object: its elements, and its child objects through itself (the call at
+// main+0x1168078). Its 0x60-byte frame sits at the entry sp - 0x60. The entry hook keeps this thread's active walkers (frame -> object);
+// a new entry at a frame means every walker at or below that frame has returned.
+#define UW_WALKER     0x1167ec0ull
+#define UW_WALKER_END 0x116808cull
+static thread_local uint64_t t_uw_walk_fp[32], t_uw_walk_obj[32];
+static thread_local int t_uw_walk_n = 0;
+
+static int uw_walker_entry(::Ctx *c, uint64_t, void *) {
+    const uint64_t fp = c->x[31] - 0x60;
+    while (t_uw_walk_n > 0 && t_uw_walk_fp[t_uw_walk_n - 1] <= fp) --t_uw_walk_n;
+    if (t_uw_walk_n < 32) {
+        t_uw_walk_fp[t_uw_walk_n] = fp;
+        t_uw_walk_obj[t_uw_walk_n] = c->x[0];
+        ++t_uw_walk_n;
+    }
+    return 0;
+}
+
+// The objects a UI draw sits in, from the layout's top object down (each a walker on the call stack): returns how many.
+static int uw_object_chain(const ::Ctx *c, uint64_t *out, int max) {
+    const uint64_t sp = c->x[31], root_lr = g_main_base + UW_ROOT_LR;
+    const uint64_t walker = g_main_base + UW_WALKER, walker_end = g_main_base + UW_WALKER_END;
+    uint64_t frames[16];
+    int n = 0;
+    uint64_t fp = c->x[29];
+    for (int d = 0; d < 40 && fp; ++d) {
+        if ((fp & 7) || !uw_stack_ok(sp, fp, 0x60)) return 0;
+        const uint64_t *f = reinterpret_cast<const uint64_t *>(fp);
+        if (f[1] >= walker && f[1] < walker_end && n < 16) frames[n++] = f[0];   // called from a walker: f[0] is that walker's frame
+        if (f[1] == root_lr) break;
+        if (f[0] <= fp) return 0;
+        fp = f[0];
+    }
+    int depth = 0;
+    for (int i = n - 1; i >= 0 && depth < max; --i) {
+        for (int j = 0; j < t_uw_walk_n; ++j) {
+            if (t_uw_walk_fp[j] != frames[i]) continue;
+            out[depth++] = t_uw_walk_obj[j];
+            break;
+        }
+    }
+    return depth;
+}
+
+static float uw_median(const float *v, int n) {
+    float s[UW_NODE_CENTRES];
+    for (int i = 0; i < n; ++i) {
+        int j = i;
+        for (; j > 0 && s[j - 1] > v[i]; --j) s[j] = s[j - 1];
+        s[j] = v[i];
+    }
+    return (n & 1) ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) * 0.5f;
+}
+
+static int uw_spans(float lw, float rw) { return lw >= UW_EDGE_BAND && rw >= UW_EDGE_BAND; }
+
+static int uw_side_for(int side, float mid, float lo, float hi, int moving) {
+    int want = side && mid * side > UW_EDGE_STAY ? side : mid < -UW_EDGE_SIDE ? -1 : mid > UW_EDGE_SIDE ? 1 : 0;
+    if ((want < 0 && lo > -UW_EDGE_REACH) || (want > 0 && hi < UW_EDGE_REACH)) return 0;
+    if (want && want != side && moving) return 0;
+    return want;
+}
+
+// UI the game places at a world position (quest markers, enemy labels, the target ring, name plates, talk bubbles, field icons). The
+// game projects the point onto its 1920 wide canvas, which spans the whole 3D frame, clamps it there and hands the place to the layout
+// position setter main+0x1150760. The hooks below keep each thread's last point and record its distance from the object the setter
+// places; its draws move by the share of the edge shift the point has (uw_item_shift: none at the centre, all of it at an edge), and
+// the game's own clamps, on-screen tests and culling keep working on 0..1920.
+//
+// The logic projects with its newest camera step, but the picture shows the camera the stick has turned since. So the setter's hook also
+// keeps the point's world place, and the draws move by the distance to where the drawn camera has it.
+#define UW_CANVAS_CENTRE  960.0f
+#define UW_CANVAS_MIDDLE  540.0f
+
+struct CanvasPoint { float x, y; };                        // on the 1920x1080 canvas
+struct DrawnSteps { uint32_t from, to; float share; };     // the camera steps the picture blends
+static std::optional<DrawnSteps> find_drawn_steps();
+static uint32_t count_field_steps();
+static std::optional<CanvasPoint> project_into_drawn_picture(const ::Ctx* c, const float world[3]);
+
+struct UwProjectedPoint {
+    float world[3] = {};
+    CanvasPoint canvas = {UW_CANVAS_CENTRE, UW_CANVAS_MIDDLE};
+    bool is_in_front = false;   // false: no world point
+};
+static thread_local float t_uw_point_x = UW_CANVAS_CENTRE;   // the final place, after the game's clamps
+static thread_local UwProjectedPoint t_uw_projected;
+
+// Where each kind of world UI has its point's final canvas x (clamped, and on the right side for a target behind the camera).
+struct UwPointSite { uint64_t offset; int reg; };
+static constexpr UwPointSite kUwPointSites[] = {
+    {0x649634, 2},   // quest marker
+    {0x7be2b4, 0},   // enemy label
+    {0x8c25b4, 0},   // name plate
+    {0x96dc08, 0},   // field target
+    {0x96eb38, 0},   // target ring
+};
+static void uw_note_point(::Ctx *c, uint64_t, void *site) { t_uw_point_x = c->v[static_cast<const UwPointSite *>(site)->reg].f[0]; }
+
+// main+0x2b1af0, the projection all world UI calls, once it has written {x, y} to [x20] for the world point [x19].
+static void uw_note_projection(::Ctx *c, uint64_t, void *) {
+    t_uw_projected.canvas = guest_load<CanvasPoint>(c->x[20]);
+    std::memcpy(t_uw_projected.world, reinterpret_cast<const void *>(c->x[19]), sizeof t_uw_projected.world);
+    t_uw_projected.is_in_front = (c->x[0] & 1) != 0;
+    t_uw_point_x = t_uw_projected.canvas.x;
+}
+
+// main+0x77f988: a talk bubble that takes a fixed place on the canvas instead of its speaker's.
+static void uw_note_fixed_place(::Ctx *, uint64_t, void *) {
+    t_uw_point_x = UW_CANVAS_CENTRE;
+    t_uw_projected = {};
+}
+
+#define UW_PLACER         0x1150760ull
+#define UW_MARKED_SLOTS   1024
+#define UW_LAYOUT_X       0x3c0   // the canvas x a layout object draws at this frame, between the places the setter was given
+static std::atomic<uint64_t> g_uw_marked_obj[UW_MARKED_SLOTS];
+static std::atomic<uint32_t> g_uw_marked_frame[UW_MARKED_SLOTS];
+
+struct UwWorldPlace {
+    uint32_t steps = 0;       // the camera steps made when it was set
+    float world[3] = {};
+    float point_x = 0.0f;     // on the canvas, after the game's clamps
+    bool is_free = false;     // the game shows it at its world point; false: held at an edge, or without a world point
+    bool has_world = false;
+};
+struct UwMarked {
+    UwWorldPlace places[4];   // the last places, newest at next - 1
+    uint32_t next = 0;
+    float anchor_x = 0.0f, anchor_y = 0.0f;   // the point's canvas place minus the object's
+};
+static UwMarked g_uw_marked[UW_MARKED_SLOTS];
+static std::mutex g_uw_marked_mu;
+
+static unsigned uw_marked_home(uint64_t obj) { return static_cast<unsigned>(((obj >> 4) * 0x9E3779B97F4A7C15ull) >> 54); }
+
+// The return addresses of the calls that place world UI: straight into the setter's thunk main+0x1146e50, or through main+0x708410,
+// whose last call before the thunk returns to main+0xf78734 and has the caller in its frame.
+static bool uw_places_world_ui(const ::Ctx *c) {
+    static constexpr uint64_t kThunkCalls[] = {0x7bdc44, 0x7be894, 0x8c1f40, 0x8c2ba0};
+    static constexpr uint64_t kWidgetCalls[] = {0x649660, 0x6496d0, 0x77f998, 0x8b1444, 0x8c61c0, 0x8c61e4, 0x96dc1c, 0x96ebe4};
+    const uint64_t ret = c->x[30] - g_main_base;
+    if (ret != 0xf78734ull) return std::ranges::count(kThunkCalls, ret) != 0;
+    const uint64_t widget_ret = uw_frame_lr(c->x[31], c->x[29]) - g_main_base;
+    return std::ranges::count(kWidgetCalls, widget_ret) != 0;
+}
+
+static int uw_placer_entry(::Ctx *c, uint64_t, void *) {
+    if (!uw_places_world_ui(c)) return 0;
+    const UwProjectedPoint &projected = t_uw_projected;
+    const bool is_clamped = std::fabs(t_uw_point_x - projected.canvas.x) > 0.5f;
+    const bool is_in_height = projected.canvas.y >= 0.0f && projected.canvas.y <= 2.0f * UW_CANVAS_MIDDLE;
+    UwWorldPlace place;
+    place.steps = count_field_steps();
+    std::memcpy(place.world, projected.world, sizeof place.world);
+    place.point_x = t_uw_point_x;
+    place.has_world = projected.is_in_front || is_clamped;
+    place.is_free = projected.is_in_front && !is_clamped && is_in_height;
+    const uint64_t obj = c->x[0];
+    const uint32_t frame = nxrt::nvn::guest_present_count();
+    const unsigned home = uw_marked_home(obj);
+    unsigned slot = home;
+    for (unsigned probe = 0; probe < 4; ++probe) {   // its own slot, else the one marked longest ago
+        const unsigned s = (home + probe) & (UW_MARKED_SLOTS - 1);
+        if (g_uw_marked_obj[s].load(std::memory_order_relaxed) == obj) { slot = s; break; }
+        if (frame - g_uw_marked_frame[s].load(std::memory_order_relaxed) > frame - g_uw_marked_frame[slot].load(std::memory_order_relaxed))
+            slot = s;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_uw_marked_mu);
+        UwMarked &marked = g_uw_marked[slot];
+        const bool is_new = g_uw_marked_obj[slot].load(std::memory_order_relaxed) != obj;
+        if (is_new) marked = {};
+        marked.places[marked.next++ % std::size(marked.places)] = place;
+        marked.anchor_x = t_uw_point_x - c->v[0].f[0];
+        if (place.is_free) marked.anchor_y = projected.canvas.y - c->v[1].f[0];
+    }
+    g_uw_marked_frame[slot].store(frame, std::memory_order_relaxed);
+    g_uw_marked_obj[slot].store(obj, std::memory_order_release);
+    return 0;
+}
+
+static int uw_find_marked_slot(uint64_t obj) {
+    const unsigned home = uw_marked_home(obj);
+    for (unsigned probe = 0; probe < 4; ++probe) {
+        const unsigned s = (home + probe) & (UW_MARKED_SLOTS - 1);
+        if (g_uw_marked_obj[s].load(std::memory_order_acquire) == obj) return static_cast<int>(s);
+    }
+    return -1;
+}
+
+// main+0x114e994, in the layout object's constructor: the memory of a marked object now holds another one.
+static void uw_forget_object(::Ctx *c, uint64_t, void *) {
+    const int slot = uw_find_marked_slot(c->x[19]);
+    if (slot >= 0) g_uw_marked_obj[slot].store(0, std::memory_order_relaxed);
+}
+
+// The newest place set by the given camera step.
+static const UwWorldPlace *uw_find_place(const UwMarked &marked, uint32_t step) {
+    const uint32_t kept = (std::min)(marked.next, static_cast<uint32_t>(std::size(marked.places)));
+    for (uint32_t age = 1; age <= kept; ++age) {
+        const UwWorldPlace &place = marked.places[(marked.next - age) % std::size(marked.places)];
+        const bool is_set_by_then = static_cast<int32_t>(step + 1 - place.steps) >= 0;
+        if (is_set_by_then) return &place;
+    }
+    return nullptr;
+}
+
+// Where the drawn camera has the world point of a marked object. drawn: where the game draws it.
+static CanvasPoint uw_project_marked(const ::Ctx *c, const UwMarked &marked, CanvasPoint drawn) {
+    const std::optional<DrawnSteps> steps = find_drawn_steps();
+    if (!steps) return drawn;
+    const UwWorldPlace *to = uw_find_place(marked, steps->to);
+    if (!to || !to->has_world) return drawn;
+    const UwWorldPlace *older = uw_find_place(marked, steps->from);
+    const UwWorldPlace *from = older && older->has_world ? older : to;
+    float world[3];
+    for (int axis = 0; axis < 3; ++axis) world[axis] = from->world[axis] + (to->world[axis] - from->world[axis]) * steps->share;
+    const std::optional<CanvasPoint> point = project_into_drawn_picture(c, world);
+    if (!point) return drawn;
+    const bool is_inside = std::fabs(point->x - UW_CANVAS_CENTRE) <= std::fabs(to->point_x - UW_CANVAS_CENTRE) &&
+                           std::fabs(point->y - UW_CANVAS_MIDDLE) <= UW_CANVAS_MIDDLE;
+    if (!to->is_free && !is_inside) return drawn;
+    return {std::clamp(point->x, 0.0f, 2.0f * UW_CANVAS_CENTRE), std::clamp(point->y, 0.0f, 2.0f * UW_CANVAS_MIDDLE)};
+}
+
+struct UwWorldPoint {
+    float x;                  // -1 at the left edge of the frame, 1 at the right
+    float shift_x, shift_y;   // from where the game draws it, in the same unit (y up)
+};
+
+// The point an object stands for.
+static std::optional<UwWorldPoint> uw_find_world_point(const ::Ctx *c, uint64_t obj) {
+    const int slot = uw_find_marked_slot(obj);
+    if (slot < 0) return std::nullopt;
+    std::lock_guard<std::mutex> lk(g_uw_marked_mu);
+    const UwMarked &marked = g_uw_marked[slot];
+    const CanvasPoint place = guest_load<CanvasPoint>(obj + UW_LAYOUT_X);
+    const CanvasPoint drawn = {place.x + marked.anchor_x, place.y + marked.anchor_y};
+    const CanvasPoint point = uw_project_marked(c, marked, drawn);
+    return UwWorldPoint{std::clamp(point.x / UW_CANVAS_CENTRE - 1.0f, -1.0f, 1.0f), (point.x - drawn.x) / UW_CANVAS_CENTRE,
+                        (drawn.y - point.y) / UW_CANVAS_MIDDLE};
+}
+
+// The side of one drawn object (a walker object the item is drawn under), from its items of the last frame: the median item place,
+// unless an item straddles the centre evenly (a centred title, list or window: *straddled).
+#define UW_NODES 1024
+static int uw_object_side(uint64_t node, float lo, float hi, float place, bool centred, int *straddled) {
+    static thread_local struct {
+        uint64_t node;
+        uint32_t frame, born, moved;
+        float c[UW_NODE_CENTRES], lw, rw, lo, hi;
+        float plo, phi, pmid;
+        int n, pn, have, side, hold, straddle, pstraddle;
+    } seen[UW_NODES];
+    *straddled = 0;
+    if (!node) return 0;
+    const uint32_t frame = t_ui_frame;
+    const unsigned home = static_cast<unsigned>(((node >> 4) * 0x9E3779B97F4A7C15ull) >> 54);
+    int i = -1;
+    unsigned victim = home;
+    for (unsigned probe = 0; probe < 8; ++probe) {   // open addressing; a miss takes the slot seen longest ago
+        const unsigned slot = (home + probe) & (UW_NODES - 1);
+        if (seen[slot].node == node) {
+            i = static_cast<int>(slot);
+            break;
+        }
+        if (frame - seen[slot].frame > frame - seen[victim].frame) victim = slot;
+    }
+    if (i < 0) {
+        i = static_cast<int>(victim);
+        std::memset(&seen[i], 0, sizeof seen[i]);
+        seen[i].node = node;
+        seen[i].frame = seen[i].born = frame;
+        seen[i].lo = seen[i].plo = 1.0f;
+        seen[i].hi = seen[i].phi = -1.0f;
+        seen[i].moved = frame - UW_MOVE_HOLD;
+        if (g_uw_trace) NXLOG_I("xc3", "uw: new object %llx first %.3f..%.3f", static_cast<unsigned long long>(node), lo, hi);
+    }
+    if (seen[i].frame != frame) {
+        const int old_side = seen[i].side;
+        const int stale = (frame - seen[i].frame) > UW_NODE_STALE;
+        seen[i].have = (!stale && seen[i].n > 0) ? 1 : 0;
+        if (stale) seen[i].side = seen[i].hold = 0, seen[i].born = frame, seen[i].pn = 0;
+        if (seen[i].have) {
+            const float mid = uw_median(seen[i].c, seen[i].n);
+            if (seen[i].pn == seen[i].n && std::fabs(mid - seen[i].pmid) > UW_NODE_MOVE) seen[i].moved = frame;
+            const float rlo = seen[i].pn ? (std::max)(seen[i].lo, seen[i].plo) : seen[i].lo;
+            const float rhi = seen[i].pn ? (std::min)(seen[i].hi, seen[i].phi) : seen[i].hi;
+            const int want = uw_spans(seen[i].lw, seen[i].rw) || seen[i].straddle ? 0
+                           : uw_side_for(seen[i].side, mid, rlo, rhi, (frame - seen[i].moved) < UW_MOVE_HOLD);
+            // free to change while the object settles after it appears; after that only a change that lasts UW_SIDE_HOLD frames
+            if (want == seen[i].side) seen[i].hold = 0;
+            else if ((frame - seen[i].born) < UW_NODE_SETTLED || ++seen[i].hold >= UW_SIDE_HOLD)
+                seen[i].side = want, seen[i].hold = 0;
+            seen[i].pmid = mid;
+            seen[i].pn = seen[i].n;
+            seen[i].plo = seen[i].lo;
+            seen[i].phi = seen[i].hi;
+            if (g_uw_trace && seen[i].side != old_side) {
+                NXLOG_I("xc3", "uw: object %llx -> side %d (mid %.3f, ends %.3f..%.3f, lw %.2f rw %.2f, n %d)",
+                        static_cast<unsigned long long>(node), seen[i].side, mid, rlo, rhi,
+                        seen[i].lw, seen[i].rw, seen[i].n);
+            }
+        }
+        seen[i].frame = frame;
+        seen[i].n = 0;
+        seen[i].pstraddle = seen[i].straddle;
+        seen[i].straddle = 0;
+        seen[i].lw = seen[i].rw = 0.0f;
+        seen[i].lo = 1.0f;
+        seen[i].hi = -1.0f;
+    }
+    const float centre = (lo + hi) * 0.5f;
+    if (seen[i].n < UW_NODE_CENTRES) seen[i].c[seen[i].n++] = place;
+    if (centre < -UW_EDGE_SIDE && hi - lo > seen[i].lw) seen[i].lw = hi - lo;
+    if (centre > UW_EDGE_SIDE && hi - lo > seen[i].rw) seen[i].rw = hi - lo;
+    if (centred) seen[i].straddle = 1;
+    if (lo < seen[i].lo) seen[i].lo = lo;
+    if (hi > seen[i].hi) seen[i].hi = hi;
+    if (!seen[i].have) {
+        const int old_side = seen[i].side;
+        seen[i].side = uw_spans(seen[i].lw, seen[i].rw) || seen[i].straddle ? 0
+                     : uw_side_for(seen[i].side, uw_median(seen[i].c, seen[i].n), seen[i].lo, seen[i].hi, 0);
+        if (g_uw_trace && seen[i].side != old_side) {
+            NXLOG_I("xc3", "uw: object %llx -> side %d first sight (n %d, ends %.3f..%.3f)",
+                    static_cast<unsigned long long>(node), seen[i].side, seen[i].n, seen[i].lo, seen[i].hi);
+        }
+    }
+    *straddled = seen[i].have ? seen[i].pstraddle : seen[i].straddle;
+    return seen[i].side;
+}
+
+// An item that straddles the centre line evenly (a centred title, list or window): the objects it belongs to are centred. The game's
+// centred items are symmetric to 1 %; a wide box anchored at one side (the loader's, -0.956..0.866) is not.
+static bool uw_straddles_centre(float lo, float hi) {
+    return lo <= -0.1f && hi >= 0.1f && std::fabs(lo + hi) <= 0.02f * (hi - lo);
+}
+
+// The edge shift of one item: every object it is drawn under learns the item, and the largest of them below the layout's top object
+// (the whole screen; it decides only the items it draws itself) that sits on one side moves it, so a group (a list's bars, texts and
+// highlights; a prompt's icon and label) moves as one; an object that straddles the centre keeps everything under it centred.
+// edge: -1 or 1 for an item anchored on that screen edge (the battle frame's corner glows): it stays on it, whatever its object does.
+struct UwShift { float x = 0.0f, y = 0.0f; };
+static UwShift uw_item_shift(const ::Ctx* c, float lo, float hi, float place, bool centred, int edge, float k) {
+    uint64_t objects[16];
+    int depth = uw_object_chain(c, objects, 16);
+    const uint64_t layout = uw_node(c);
+    for (int d = 0; d < depth; ++d) {
+        const std::optional<UwWorldPoint> point = uw_find_world_point(c, objects[d]);
+        if (!point) continue;
+        if (g_uw_trace) {
+            static thread_local uint64_t logged = 0;
+            if (logged != objects[d]) NXLOG_I("xc3", "uw: object %llx is placed by a marker (depth %d of %d)", static_cast<unsigned long long>(objects[d]), d, depth);
+            logged = objects[d];
+        }
+        return {point->x * (1.0f - k) + point->shift_x * k, point->shift_y};
+    }
+    if (edge) return {static_cast<float>(edge) * (1.0f - k)};
+    if (!g_uw_edges) return {};
+    if (depth == 0) {
+        objects[0] = layout;
+        depth = 1;
+    }
+    int decided = 0;
+    bool settled = false;
+    for (int d = 0; d < depth; ++d) {   // the top object learns every item (its own items, the loader text, decide with the whole screen)
+        int straddled = 0;
+        const int side = uw_object_side(objects[d], lo, hi, place, centred, &straddled);
+        if (settled || (d == 0 && depth > 1)) continue;
+        if (side) decided = side, settled = true;
+        else if (straddled) settled = true;
+    }
+    return {static_cast<float>(decided) * (1.0f - k)};
+}
+
+static void uw_note_target(int w, int h, bool is_display) {
+    (void)is_display;
+    const bool is_fitted = g_uw_w != 0;   // otherwise only world UI moves, on any target
+    const int on = !is_fitted || (w == static_cast<int>(g_uw_w) && h == static_cast<int>(g_uw_h)) ? 1 : 0;
+    if (on) t_ui_frame = nxrt::nvn::guest_present_count();
+    t_ui_on_output = on;
+    t_ui_in_rect = 0;
+    t_ui_cam = 0;
+}
+
+static void uw_ubo_bind(uint32_t stage, int index, uint64_t addr, uint64_t size) {
+    if (!t_ui_on_output || stage != 0 || !addr) return;
+    ::Ctx *c = nxrt::kernel::current_ctx();
+    if (!c || c->x[30] != g_main_base + UW_BIND_RET) return;
+    if (index == 1) {
+        t_ui_cam = (size >= 0x40) ? addr : 0;
+        return;
+    }
+    if (index != 0 || t_ui_in_rect || size < 0x80 || size > 0x400) return;
+    if (uw_frame_lr(c->x[31], c->x[29]) != g_main_base + UW_BIND_LR) return;
+    if (t_ui_cam) {   // perspective camera (3D-tilted X menu, etc.): game already projected for real aspect
+        const float *p = reinterpret_cast<const float *>(t_ui_cam);
+        if (p[12] != 0.0f || p[13] != 0.0f || p[14] != 0.0f) return;
+    }
+    float *f = reinterpret_cast<float *>(addr);
+    if (f[2] != 0.0f || f[6] != 0.0f || f[8] != 0.0f || f[9] != 0.0f || f[10] != 0.0f || f[11] != 0.0f) return;
+    static thread_local struct { uint64_t addr; float x, t; } done[256];
+    const unsigned slot = static_cast<unsigned>(addr >> 4) & 255u;
+    if (done[slot].addr == addr && done[slot].x == f[0] && done[slot].t == f[3]) return;
+    const float a = f[3], b = f[3] + f[0];
+    float lo = a < b ? a : b, hi = a < b ? b : a;
+    // Full-canvas fades, dim layers, and vignettes keep full width; canvas-unit shapes (minimap ring/compass, and
+    // non-uniformly scaled canvas-unit meshes such as the Objective backdrop with |f[0]| > 2.05) narrow by origin.
+    if (std::fabs(f[0]) >= UW_FULL_WIDTH || (hi - lo >= 1.0f && (lo <= -0.99f || hi >= 0.99f))) {
+        if (f[1] == 0.0f && f[4] == 0.0f && f[0] > 0.0f && f[5] < 0.0f &&
+            std::fabs(f[3] + 1.0f) < 0.001f && std::fabs(f[7] - 1.0f) < 0.001f) {
+            if (!nxrt::media::is_movie_playing()) return;
+            // the whole-canvas quad of a movie (16:9 video): a centred 16:9 frame, black beside it
+            f[0] *= g_uw_k;
+            f[3] *= g_uw_k;
+            done[slot].addr = addr;
+            done[slot].x = f[0];
+            done[slot].t = f[3];
+            return;
+        }
+        const float rx = std::hypot(f[0], f[1]), ry = std::hypot(f[4], f[5]);
+        const bool is_canvas_mesh = (rx > 0.0f && std::fabs(ry / rx - 16.0f / 9.0f) <= 0.02f) ||
+                                    (std::fabs(f[0]) > 2.05f && (lo > -0.99f || hi < 0.99f));
+        if (!is_canvas_mesh) return;
+        // a canvas-unit layer placed at the screen centre is the whole screen (the tutorial's dim): it keeps full width
+        if (std::fabs(f[3]) < 0.001f && std::fabs(f[7]) < 0.001f) return;
+        lo = hi = f[3];
+    }
+    const float k = g_uw_k;
+    // where the item sits: a negative x scale draws it leftwards from its origin (right-aligned text: the origin is its place), else
+    // it extends from the origin and its middle is the better guess (text batches keep the glyph offsets in their vertices)
+    const bool leftwards = f[0] < 0.0f;
+    const float place = leftwards ? f[3] : (lo + hi) * 0.5f;
+    const int edge = f[3] <= -0.99f ? -1 : f[3] >= 0.99f ? 1 : 0;
+    const UwShift shift = uw_item_shift(c, lo, hi, place, !leftwards && uw_straddles_centre(lo, hi), edge, k);
+    f[0] *= k;
+    f[1] *= k;
+    f[3] = f[3] * k + shift.x;
+    f[7] += shift.y;
+    done[slot].addr = addr;
+    done[slot].x = f[0];
+    done[slot].t = f[3];
+}
+
+static void uw_rect(float r[4], bool viewport) {
+    const bool is_fitted = g_uw_w != 0;
+    if (!is_fitted || !t_ui_on_output) return;
+    if (r[0] <= 0.0f && r[2] >= static_cast<float>(g_uw_w)) {
+        if (viewport) t_ui_in_rect = 0;
+        return;
+    }
+    ::Ctx *c = nxrt::kernel::current_ctx();
+    if (!c || uw_frame_lr(c->x[31], c->x[29]) != g_main_base + UW_CLIP_LR) return;
+    const float k = g_uw_k;
+    const float mid = static_cast<float>(g_uw_w) * 0.5f;
+    const float lo = r[0] / mid - 1.0f, hi = (r[0] + r[2]) / mid - 1.0f;
+    const UwShift shift = uw_item_shift(c, lo, hi, (lo + hi) * 0.5f, uw_straddles_centre(lo, hi), 0, k);
+    const float x = mid + (r[0] - mid) * k + shift.x * mid;
+    const float w = r[2] * k;
+    r[0] = std::floor(x + 0.5f);
+    r[2] = std::floor(x + w + 0.5f) - r[0];
+    r[1] -= std::floor(shift.y * static_cast<float>(g_uw_h) * 0.5f + 0.5f);
+    if (viewport) t_ui_in_rect = 1;
+}
+
+// ---- 3.0.0 built-in code patches and resolution table ------------------------------------------------------------------------
+static constexpr uint64_t kNs2CanvasPatchOff = 0x1174540ull;                 // the UI canvas size, patched to stay 1920x1080
+static constexpr uint32_t kNs2CanvasPatch    = 0x1e204060u;                  // fmov s0, s3
+static constexpr uint64_t kNs2ResTableOff    = 0x14eab3cull;                 // 7 (w, h) u32 pairs in .rodata
+
+// Set up applies tools/mods/xc3_builtin_patches.py to main before the lift; an older setup (or another build of the game) did
+// not, and then none of this may arm: a widened table without the canvas fix shrinks the whole UI.
+static bool ns2_builtin_patches_present(uint64_t main_base) {
+    const uint64_t address = main_base + kNs2CanvasPatchOff;
+    if (!nxrt::mem::is_mapped(address, 4)) return false;
+    uint32_t word = 0;
+    std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof word);
+    return word == kNs2CanvasPatch;
+}
+
+// Widens pairs 1..6 of the resolution table to the frame (pair 1, the full-size tier) and its steps down, each a multiple of 4
+// so the game's quarter-resolution TSSAO gather never lands between depth texels (black splotches on the ground). Pair 0 stays.
+// Refuses anything but the vanilla 3.0.0 table.
+static bool ns2_patch_resolution_table(uint64_t main_base, unsigned w, unsigned h) {
+    static constexpr uint32_t kVanilla[14] = {2560, 1440, 3840, 2160, 3072, 1728, 2560, 1440, 1920, 1080, 1536, 864, 1280, 720};
+    auto r4 = [](double v) -> uint32_t {
+        const uint32_t u = static_cast<uint32_t>(v + 2.0) & ~3u;
+        return u < 4u ? 4u : u;
+    };
+    const uint64_t table_addr = main_base + kNs2ResTableOff;
+    if (!nxrt::mem::is_mapped(table_addr, sizeof kVanilla)) return false;
+    if (std::memcmp(reinterpret_cast<const void*>(table_addr), kVanilla, sizeof kVanilla) != 0) {
+        NXLOG_W("xc3", "ultrawide: the resolution table at main+0x%llx is not 3.0.0's; left alone",
+                static_cast<unsigned long long>(kNs2ResTableOff));
+        return false;
+    }
+    const uint32_t want[14] = {
+        2560, 1440,
+        w, h,
+        r4(w * 0.8),       r4(h * 0.8),
+        r4(w * 2.0 / 3.0), r4(h * 2.0 / 3.0),
+        r4(w * 0.5),       r4(h * 0.5),
+        r4(w * 0.4),       r4(h * 0.4),
+        r4(w / 3.0),       r4(h / 3.0),
+    };
+    if (!nxrt::mem::protect(table_addr, sizeof want, nxrt::mem::Prot::RW)) {
+        NXLOG_W("xc3", "ultrawide: cannot make the resolution table writable");
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(table_addr), want, sizeof want);
+    nxrt::mem::protect(table_addr, sizeof want, nxrt::mem::Prot::R);
+    NXLOG_I("xc3", "ultrawide: resolution table widened to %ux%u (steps down to %ux%u)", w, h, want[12], want[13]);
+    return true;
+}
+
+// The frame the UI fits: [xc3] uw_frame when set, else [am] resolution when it is wider than 16:9 (the F1 output resolution),
+// else the window the game started in. Capped at 7680 wide and 2160 high (keeping the aspect) and rounded to multiples of 4, the
+// size the widened table hands the game, which is what uw_note_target compares render targets against.
+static bool ns2_uw_frame(unsigned* out_w, unsigned* out_h, const char** src) {
+    const std::string mode = nxrt::config_get_str("xc3", "ultrawide", "auto");
+    if (mode == "off" || mode == "0" || mode == "false" || mode == "OFF" || mode == "FALSE") return false;
+    auto parse = [](const std::string& s, double* w, double* h) {
+        unsigned a = 0, b = 0;
+        if (s.empty() || std::sscanf(s.c_str(), "%u%*[xX]%u", &a, &b) != 2 || a < 640 || b < 360) return false;
+        *w = a;
+        *h = b;
+        return true;
+    };
+    double w = 0, h = 0;
+    if (parse(nxrt::config_get_str("xc3", "uw_frame", ""), &w, &h)) {
+        *src = "[xc3] uw_frame";
+    } else if (parse(nxrt::config_get_str("am", "resolution", ""), &w, &h) && w / h > 1.80) {
+        *src = "[am] resolution";
+    } else if (g_boot_win_w >= 640 && g_boot_win_h >= 360) {
+        w = g_boot_win_w;
+        h = g_boot_win_h;
+        *src = "window";
+    } else {
+        return false;
+    }
+    if (w > 7680.0) { h *= 7680.0 / w; w = 7680.0; }
+    if (h > 2160.0) { w *= 2160.0 / h; h = 2160.0; }
+    *out_w = static_cast<unsigned>(w + 2.0) & ~3u;
+    *out_h = static_cast<unsigned>(h + 2.0) & ~3u;
+    return true;
+}
+
+// The 3D camera: the scene's caller (main+0x127a770) hands the perspective setter a fixed 16:9 aspect (0x3fe38e39), whatever size the
+// widened table renders at, so the picture is stretched. The setter (main+0x11f8950) copies {fov, aspect, near, far} to [cam + 0x420];
+// the projection updater (main+0x11fec50) covers cameras whose aspect was written without it. A 16:9 aspect becomes the frame's (Hor+).
+static float g_ns2_camera_aspect = 16.0f / 9.0f;
+
+template <typename T>
+static void guest_store(uint64_t address, T value) {
+    std::memcpy(reinterpret_cast<void*>(address), &value, sizeof value);
+}
+
+static bool is_console_aspect(float aspect) {
+    return aspect >= 1.70f && aspect <= 1.85f;
+}
+
+// The field camera turned in every picture. The game moves it 30 times a second and draws a blend of its last two steps, up to 33 ms late.
+// Here each frame adds its part of the stick's turn, the blend shows it at once, and the next step takes the same sum: the speed stays the
+// game's. Offsets in docs/XC3-MAIN-SITES.md.
+struct FieldUpdate {
+    nxrt::extras::FrameWarpOrbit orbit;
+    float eye[3] = {};
+    nxrt::extras::FrameWarpTurn by_stick;   // turned by the stick so far
+    uint32_t number = 0;                    // counts the steps
+};
+
+constexpr uint64_t kCameraStateSize = 0x3a0;
+
+struct FieldOrbit {
+    std::mutex mu;
+    FieldUpdate updates[8];   // the last steps, newest at next - 1
+    uint32_t next = 0;
+    float yaw_per_step = 0.0f, pitch_per_step = 0.0f;   // radians at full curve, from the last step the stick turned the camera
+    bool invert_x = false, invert_y = false;
+    float seconds = 0.0f, steps = 0.0f;                 // the step in progress
+    bool stick_turns = false;                           // it turns from the stick
+    bool takes_waiting = false;                         // it turns by the waiting part
+    float waiting_x = 0.0f, waiting_y = 0.0f;           // stick curve times game steps, shown and not yet in a step
+    nxrt::extras::FrameWarpTurn by_stick, wall_ahead;   // of the step in progress
+    nxrt::extras::FrameWarpTurn shown_by_stick;         // turned by the stick so far, for the picture about to be drawn
+    uint64_t shown_ns = 0;
+    uint64_t blended = 0;                               // the blended camera of the next picture, 0: another camera has the scene
+    FieldUpdate blended_from, blended_to;
+    float blended_share = 0.0f;
+    nxrt::extras::FrameWarpOrbit drawn;                 // the camera of the picture being drawn
+    float drawn_eye[3] = {};
+    alignas(16) uint8_t drawn_state[kCameraStateSize] = {};   // the game's camera state, with its matrices
+    bool is_drawn = false;
+};
+static FieldOrbit g_field;
+
+static float distance_between(const float a[3], const float b[3]) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+static float blend(float from, float to, float share) {
+    return from + (to - from) * share;
+}
+
+static float angle_between(float from, float to) {
+    return std::remainder(to - from, 2.0f * std::numbers::pi_v<float>);
+}
+
+static float blend_angle(float from, float to, float share) {
+    return from + angle_between(from, to) * share;
+}
+
+static float within_pitch_limits(const nxrt::extras::FrameWarpOrbit& o, float pitch) {
+    const auto [lowest, highest] = std::minmax(o.pitch_min, o.pitch_max);
+    return std::clamp(pitch, lowest, highest);
+}
+
+// The field camera's controller. Under g_field.mu.
+static nxrt::extras::FrameWarpOrbit read_field_orbit(uint64_t fc) {
+    const float to_radians = std::numbers::pi_v<float> / 180.0f;
+    const float pitch_offset = guest_load<float>(fc + 0x260);
+    const bool step_known = g_field.seconds > 0.0f && g_field.seconds < 0.5f && g_field.steps > 0.0f;
+    const float steps_per_second = step_known ? g_field.steps / g_field.seconds : 0.0f;
+    nxrt::extras::FrameWarpOrbit o;
+    o.yaw = guest_load<float>(fc + 0x250);
+    o.pitch = guest_load<float>(fc + 0x258);
+    o.pitch_min = -guest_load<float>(fc + 0xf0) * to_radians - pitch_offset;
+    o.pitch_max = guest_load<float>(fc + 0xec) * to_radians - pitch_offset;
+    o.yaw_per_second = g_field.yaw_per_step * steps_per_second;
+    o.pitch_per_second = g_field.pitch_per_step * steps_per_second;
+    o.invert_x = g_field.invert_x;
+    o.invert_y = g_field.invert_y;
+    o.turning = g_field.stick_turns;
+    return o;
+}
+
+// The part of the waiting turn a step takes, as the curve of the stick it reads: no more than the game's own full turn, or it takes the turn
+// for a camera cut. The rest waits for the next step. Under g_field.mu.
+static float take_waiting_turn(float& waiting, float stick_curve) {
+    const float taken = g_field.takes_waiting ? std::clamp(waiting / g_field.steps, -1.0f, 1.0f) : stick_curve;
+    waiting = g_field.takes_waiting ? waiting - taken * g_field.steps : 0.0f;
+    return taken;
+}
+
+static bool stick_turns_field_camera(uint64_t fc) {
+    const bool turn_held = guest_load<float>(fc + 0x294) > 0.0f;
+    const bool turn_skipped = (guest_load<uint8_t>(fc + 0x2ed) & 1) != 0;
+    const bool stick_zooms = (guest_load<uint8_t>(fc + 0x1b8) & 0xc) != 0 && guest_load<uint8_t>(fc + 0x5502) == 0;
+    return !turn_held && !turn_skipped && !stick_zooms;
+}
+
+// At the start of every frame, right after the input was read and before the picture is drawn.
+static void add_field_turn_of_frame() {
+    const uint64_t game = guest_load<uint64_t>(g_main_base + 0x1b0ca20);
+    if (!game) return;
+    constexpr float kStepSeconds = 1.0f / 30.0f;
+    const float frame_steps = std::clamp(guest_load<float>(game + 0x2f9c) / kStepSeconds, 0.0f, 1.0f);
+    std::lock_guard<std::mutex> lk(g_field.mu);
+    const uint64_t now = nxrt::FrameLimiter::now_ns();
+    const nxrt::extras::CameraStick stick = nxrt::extras::camera_stick_between(g_field.shown_ns, now);
+    g_field.shown_ns = now;
+    if (g_field.stick_turns) {
+        g_field.waiting_x += (g_field.invert_x ? -stick.x : stick.x) * frame_steps;
+        g_field.waiting_y += (g_field.invert_y ? -stick.y : stick.y) * frame_steps;
+    }
+    g_field.shown_by_stick.yaw = g_field.by_stick.yaw + g_field.waiting_x * g_field.yaw_per_step;
+    g_field.shown_by_stick.pitch = g_field.by_stick.pitch + g_field.waiting_y * g_field.pitch_per_step;
+}
+
+static void note_field_update(uint64_t fc, uint64_t sp) {
+    std::lock_guard<std::mutex> lk(g_field.mu);
+    const uint32_t number = g_field.next++;
+    FieldUpdate& u = g_field.updates[number % std::size(g_field.updates)];
+    u.number = number;
+    u.orbit = read_field_orbit(fc);
+    std::memcpy(u.eye, reinterpret_cast<const void*>(sp + 0x50), sizeof u.eye);
+    std::memcpy(u.orbit.pivot, reinterpret_cast<const void*>(sp + 0x40), sizeof u.orbit.pivot);
+    u.orbit.sampled_ns = nxrt::FrameLimiter::now_ns();
+    u.by_stick = g_field.by_stick;
+}
+
+// Two steps in a row with these eyes (within 2% of the orbit distance), the newest of equals: only the field camera has them.
+static bool find_field_steps(const float from_eye[3], const float to_eye[3], FieldUpdate* from, FieldUpdate* to) {
+    const int64_t now = static_cast<int64_t>(nxrt::FrameLimiter::now_ns());
+    float best = 0.02f;
+    bool found = false;
+    for (uint32_t age = 1; age < std::size(g_field.updates); ++age) {
+        const FieldUpdate& newer = g_field.updates[(g_field.next - age) % std::size(g_field.updates)];
+        const FieldUpdate& older = g_field.updates[(g_field.next - age - 1) % std::size(g_field.updates)];
+        const bool is_recent = older.orbit.sampled_ns && now - static_cast<int64_t>(older.orbit.sampled_ns) < 450000000;
+        if (!is_recent) break;
+        const float orbit_distance = distance_between(newer.eye, newer.orbit.pivot) + 0.1f;
+        const float share = (distance_between(newer.eye, to_eye) + distance_between(older.eye, from_eye)) / orbit_distance;
+        if (share >= best - 1e-4f) continue;
+        best = share;
+        found = true;
+        *from = older;
+        *to = newer;
+    }
+    return found;
+}
+
+// Turns v (a direction, or a place relative to the pivot) by yaw about the world's up axis, then by pitch about the level axis across the
+// turned eye.
+struct FieldTurn {
+    float yaw = 0.0f, pitch = 0.0f;
+    float across[3] = {1.0f, 0.0f, 0.0f};
+
+    FieldTurn(float yaw, float pitch, const float eye_from_pivot[3]) : yaw(yaw), pitch(pitch) {
+        const float cy = std::cos(yaw), sy = std::sin(yaw);
+        const float turned_x = eye_from_pivot[0] * cy + eye_from_pivot[2] * sy, turned_z = eye_from_pivot[2] * cy - eye_from_pivot[0] * sy;
+        const float level = std::hypot(turned_x, turned_z);
+        if (level <= 1e-4f) return;
+        across[0] = -turned_z / level;
+        across[2] = turned_x / level;
+    }
+
+    void apply(float v[3]) const {
+        const float cy = std::cos(yaw), sy = std::sin(yaw);
+        const float x = v[0] * cy + v[2] * sy, y = v[1], z = v[2] * cy - v[0] * sy;
+        const float cp = std::cos(pitch), sp = std::sin(pitch);
+        const float along = (across[0] * x + across[2] * z) * (1.0f - cp);
+        v[0] = x * cp - across[2] * y * sp + across[0] * along;
+        v[1] = y * cp + (across[2] * x - across[0] * z) * sp;
+        v[2] = z * cp + across[0] * y * sp + across[2] * along;
+    }
+};
+
+static void turn_back_from_wall_ahead(float eye[3], const float pivot[3]) {
+    std::lock_guard<std::mutex> lk(g_field.mu);
+    float offset[3] = {eye[0] - pivot[0], eye[1] - pivot[1], eye[2] - pivot[2]};
+    const FieldTurn back(-g_field.wall_ahead.yaw, -g_field.wall_ahead.pitch, offset);
+    back.apply(offset);
+    for (int axis = 0; axis < 3; ++axis) eye[axis] = pivot[axis] + offset[axis];
+}
+
+static nxrt::GuestFn g_blend_camera = nullptr, g_update_camera_matrices = nullptr;
+
+// main+0x146ca60: x1 = the camera drawn = x0 (older step) blended to x2 (newer step) by v0. It runs before the frame reads its input.
+static void blend_camera(::Ctx* c) {
+    const uint64_t older = c->x[0], blended = c->x[1], newer = c->x[2];
+    const uint64_t cut_flag = guest_load<uint64_t>(g_main_base + 0x1acaca0);
+    const bool was_cut = guest_load<uint8_t>(cut_flag) != 0;
+    const float asked_share = c->v[0].f[0];
+    g_blend_camera(c);
+    const bool is_cut = !was_cut && guest_load<uint8_t>(cut_flag) != 0;
+    const float share = is_cut ? 0.0f : asked_share;   // at a cut the game draws the older step
+    std::lock_guard<std::mutex> lk(g_field.mu);
+    const bool is_field = find_field_steps(reinterpret_cast<const float*>(older + 0x10), reinterpret_cast<const float*>(newer + 0x10),
+                                           &g_field.blended_from, &g_field.blended_to);
+    if (!is_field) return;
+    constexpr float kLongestStep = 2.0f;   // the game's own limit for a cut
+    const bool target_jumps = distance_between(g_field.blended_from.orbit.pivot, g_field.blended_to.orbit.pivot) > kLongestStep;
+    if (target_jumps) return;
+    g_field.blended = blended;
+    g_field.blended_share = share;
+}
+
+// The render thread, before it records a picture.
+static void turn_blended_camera(::Ctx* c) {
+    std::lock_guard<std::mutex> lk(g_field.mu);
+    const uint64_t drawn = g_field.blended;
+    g_field.blended = 0;
+    g_field.is_drawn = false;
+    if (!drawn || !g_field.shown_ns) return;
+    const FieldUpdate& from = g_field.blended_from;
+    const FieldUpdate& to = g_field.blended_to;
+    const float share = g_field.blended_share;
+    nxrt::extras::FrameWarpOrbit o = to.orbit;
+    for (int axis = 0; axis < 3; ++axis) o.pivot[axis] = blend(from.orbit.pivot[axis], to.orbit.pivot[axis], share);
+    o.yaw = blend_angle(from.orbit.yaw, to.orbit.yaw, share);
+    o.pitch = blend(from.orbit.pitch, to.orbit.pitch, share);
+    const float eye_yaw = o.yaw, eye_pitch = o.pitch;
+    o.yaw += angle_between(blend_angle(from.by_stick.yaw, to.by_stick.yaw, share), g_field.shown_by_stick.yaw);
+    o.pitch += g_field.shown_by_stick.pitch - blend(from.by_stick.pitch, to.by_stick.pitch, share);
+    o.pitch = within_pitch_limits(o, o.pitch);
+    o.sampled_ns = g_field.shown_ns;
+    o.drawn_ahead = nxrt::extras::framewarp_turn_ahead(o);
+
+    float* eye = reinterpret_cast<float*>(drawn + 0x10);
+    float offset[3] = {eye[0] - o.pivot[0], eye[1] - o.pivot[1], eye[2] - o.pivot[2]};
+    // the game's blend cuts straight across the circle between the two eyes, which brings the eye nearer in every other picture
+    const float distance = blend(distance_between(from.eye, from.orbit.pivot), distance_between(to.eye, to.orbit.pivot), share);
+    const float outwards = distance / (std::hypot(offset[0], offset[1], offset[2]) + 1e-6f);
+    for (float& axis : offset) axis *= outwards;
+    const FieldTurn turn(o.yaw + o.drawn_ahead.yaw - eye_yaw, o.pitch + o.drawn_ahead.pitch - eye_pitch, offset);
+    turn.apply(offset);
+    for (int axis = 0; axis < 3; ++axis) eye[axis] = o.pivot[axis] + offset[axis];
+    for (uint64_t direction = drawn + 0x40; direction < drawn + 0x70; direction += 0x10) turn.apply(reinterpret_cast<float*>(direction));
+    std::memcpy(reinterpret_cast<void*>(drawn + 0x70), eye, sizeof offset);
+    guest_store<uint32_t>(drawn + 0x140, guest_load<uint32_t>(drawn + 0x140) | 0x11);   // its matrix changed
+    c->x[0] = drawn + 0x10;
+    g_update_camera_matrices(c);
+    std::memcpy(g_field.drawn_eye, eye, sizeof g_field.drawn_eye);
+    std::memcpy(g_field.drawn_state, reinterpret_cast<const void*>(drawn), sizeof g_field.drawn_state);
+    g_field.drawn = o;
+    g_field.is_drawn = true;
+}
+
+static std::optional<DrawnSteps> find_drawn_steps() {
+    std::lock_guard<std::mutex> lk(g_field.mu);
+    if (!g_field.is_drawn) return std::nullopt;
+    return DrawnSteps{g_field.blended_from.number, g_field.blended_to.number, g_field.blended_share};
+}
+
+static uint32_t count_field_steps() {
+    std::lock_guard<std::mutex> lk(g_field.mu);
+    return g_field.next;
+}
+
+// main+0x1467810, the game's own projection onto its canvas, with the camera of the picture being drawn. None behind the camera.
+static std::optional<CanvasPoint> project_into_drawn_picture(const ::Ctx* c, const float world[3]) {
+    static const nxrt::GuestFn project = nxrt::fn_lookup(g_main_base + 0x1467810);
+    if (!project) return std::nullopt;
+    const int32_t canvas[2] = {1920, 1080};
+    uint64_t camera[0x88 / 8] = {};
+    float point[4] = {};
+    ::Ctx call = *c;
+    std::lock_guard<std::mutex> lk(g_field.mu);
+    camera[0x78 / 8] = camera[0x80 / 8] = reinterpret_cast<uint64_t>(g_field.drawn_state);
+    call.x[0] = reinterpret_cast<uint64_t>(point);
+    call.x[1] = reinterpret_cast<uint64_t>(camera);
+    call.x[2] = 1;
+    call.x[3] = reinterpret_cast<uint64_t>(world);
+    call.x[4] = reinterpret_cast<uint64_t>(canvas);
+    project(&call);
+    const bool in_front = (call.x[0] & 1) != 0;
+    if (!in_front) return std::nullopt;
+    return CanvasPoint{point[0], point[1]};
+}
+
+static void arm_frame_warp_camera(uint64_t main_base) {
+    nxrt::hook_add_inline(main_base + 0x127a7e4, [](::Ctx* c, uint64_t, void*) {
+        const uint64_t cam = c->x[22];
+        if (!nxrt::mem::is_mapped(cam, 0x430)) return;
+        const float* eye = reinterpret_cast<const float*>(cam + 0x3d4);
+        const float* view = reinterpret_cast<const float*>(cam);
+        nxrt::extras::FrameWarpOrbit orbit;
+        {
+            std::lock_guard<std::mutex> lk(g_field.mu);
+            const bool same_eye = g_field.is_drawn && distance_between(eye, g_field.drawn_eye) < 0.01f;
+            if (!same_eye) return;
+            orbit = g_field.drawn;
+        }
+        // about 4 views a frame share the field camera's eye: the field camera has the screen's aspect and looks at the orbit target
+        const float aspect = guest_load<float>(cam + 0x424);
+        const bool screen_aspect = g_ns2_camera_aspect <= 0.0f || std::fabs(aspect - g_ns2_camera_aspect) < 0.01f;
+        const float to_target[3] = {orbit.pivot[0] - eye[0], orbit.pivot[1] - eye[1], orbit.pivot[2] - eye[2]};
+        const float to_target_length = std::sqrt(to_target[0] * to_target[0] + to_target[1] * to_target[1] + to_target[2] * to_target[2]);
+        const float axis_length = std::sqrt(view[8] * view[8] + view[9] * view[9] + view[10] * view[10]);
+        const float facing = (view[8] * to_target[0] + view[9] * to_target[1] + view[10] * to_target[2]) /
+                             (to_target_length * axis_length + 1e-6f);
+        const bool looks_at_target = std::fabs(facing) > 0.9f;
+        if (!screen_aspect || !looks_at_target) return;
+        nxrt::extras::framewarp_note_camera(reinterpret_cast<const float*>(cam), reinterpret_cast<const float*>(cam + 0x40), eye, orbit);
+    });
+    NXLOG_I("xc3", "Frame Warp: the field camera and its turn rates are handed to the runtime every frame");
+}
+
+static void arm_world_ui(uint64_t main_base) {
+    nxrt::nvn::set_uw_ui_hooks(uw_note_target, uw_ubo_bind, uw_rect);
+    nxrt::hook_add_entry(main_base + UW_WALKER, uw_walker_entry);
+    for (const UwPointSite &site : kUwPointSites)
+        nxrt::hook_add_inline(main_base + site.offset, uw_note_point, const_cast<UwPointSite *>(&site));
+    nxrt::hook_add_inline(main_base + 0x2b1b40, uw_note_projection);
+    nxrt::hook_add_inline(main_base + 0x77f988, uw_note_fixed_place);
+    nxrt::hook_add_inline(main_base + 0x114e994, uw_forget_object);
+    nxrt::hook_add_entry(main_base + UW_PLACER, uw_placer_entry);
+}
+
+static void arm_field_camera(uint64_t main_base) {
+    const bool is_300 = has_code({{main_base + 0x2bc0b0, 0xd503237fu}, {main_base + 0x2bc504, 0x1e2a0c00u}, {main_base + 0x2bc518, 0x7100051fu},
+                                  {main_base + 0x2bc5d4, 0x1e200900u}, {main_base + 0x2bc608, 0x1e200940u}, {main_base + 0x2ba460, 0x1e2e1001u},
+                                  {main_base + 0x2ba300, 0x1e220808u}, {main_base + 0x2bae60, 0x910143e0u}, {main_base + 0x127a7e4, 0x2d4d0a81u}, {main_base + 0x146ca60, 0xd503237fu},
+                                  {main_base + 0x146ca64, 0xd101c3ffu}, {main_base + 0x146fdb0, 0xb9413008u}, {main_base + 0x147b9d0, 0xbd6f9d00u}});
+    g_blend_camera = is_300 ? nxrt::fn_lookup(main_base + 0x146ca60) : nullptr;
+    g_update_camera_matrices = is_300 ? nxrt::fn_lookup(main_base + 0x146fdb0) : nullptr;
+    if (!g_blend_camera || !g_update_camera_matrices) {
+        NXLOG_W("xc3", "field camera: this is not the 3.0.0 camera code, it turns 30 times a second and Frame Warp shows the pictures unwarped");
+        return;
+    }
+    nxrt::fn_register(main_base + 0x146ca60, blend_camera);
+    nxrt::hook_add_entry(main_base + 0x2bc0b0, [](::Ctx* c, uint64_t, void*) -> int {
+        const uint64_t fc = c->x[0], step = c->x[1];
+        const float game_x = guest_load<float>(fc + 0x1b0), game_y = guest_load<float>(fc + 0x1b4);
+        std::lock_guard<std::mutex> lk(g_field.mu);
+        g_field.seconds = guest_load<float>(step + 8);
+        g_field.steps = guest_load<float>(step + 0xc);
+        const bool turned_before = g_field.stick_turns;
+        g_field.stick_turns = stick_turns_field_camera(fc) && g_field.steps > 0.0f;
+        g_field.takes_waiting = turned_before && g_field.stick_turns;
+        // a push released before this step: the game turns only while it reads a pushed stick
+        const bool released = g_field.takes_waiting && game_x == 0.0f && game_y == 0.0f;
+        const bool turn_waits = std::fabs(g_field.waiting_x) > 1e-4f || std::fabs(g_field.waiting_y) > 1e-4f;
+        if (released && turn_waits) guest_store<float>(fc + 0x1b0, 1e-3f);
+        return 0;
+    });
+    // before the eye is built and pulled in front of walls: s1 = yaw, s0 = -(pitch offset + pitch). The wall is looked for where the held
+    // stick has the camera when this step is drawn; after the pull (below) the eye goes back to the step's own angle.
+    nxrt::hook_add_inline(main_base + 0x2ba300, [](::Ctx* c, uint64_t, void*) {
+        const nxrt::extras::CameraStick stick = nxrt::extras::camera_stick_now();
+        constexpr float kStepsUntilDrawn = 2.0f;
+        std::lock_guard<std::mutex> lk(g_field.mu);
+        g_field.wall_ahead = {};
+        if (!g_field.stick_turns) g_field.waiting_x = g_field.waiting_y = 0.0f;
+        if (g_field.stick_turns) {
+            const nxrt::extras::FrameWarpOrbit o = read_field_orbit(c->x[19]);
+            const float yaw = (o.invert_x ? -stick.x : stick.x) * g_field.yaw_per_step * kStepsUntilDrawn;
+            const float pitch = (o.invert_y ? -stick.y : stick.y) * g_field.pitch_per_step * kStepsUntilDrawn;
+            g_field.wall_ahead = {yaw, within_pitch_limits(o, o.pitch + pitch) - o.pitch};
+        }
+        c->v[1].f[0] += g_field.wall_ahead.yaw;
+        c->v[0].f[0] -= g_field.wall_ahead.pitch;
+    });
+    nxrt::hook_add_inline(main_base + 0x2ba460, [](::Ctx* c, uint64_t, void*) {
+        const uint64_t sp = c->x[31];
+        turn_back_from_wall_ahead(reinterpret_cast<float*>(sp + 0x50), reinterpret_cast<const float*>(sp + 0x40));
+    });
+    // the step's camera is final here: near the ground the game moves the eye again after the pull
+    nxrt::hook_add_inline(main_base + 0x2bae60, [](::Ctx* c, uint64_t, void*) { note_field_update(c->x[19], c->x[31]); });
+    nxrt::hook_add_inline(main_base + 0x2bc504, [](::Ctx* c, uint64_t, void*) {
+        std::lock_guard<std::mutex> lk(g_field.mu);
+        g_field.invert_x = (c->x[8] & 0xffff) == 1;
+    });
+    nxrt::hook_add_inline(main_base + 0x2bc518, [](::Ctx* c, uint64_t, void*) {
+        std::lock_guard<std::mutex> lk(g_field.mu);
+        g_field.invert_y = (c->x[8] & 0xffff) == 1;
+    });
+    // s0 = the turn per step at full curve, s8 and s10 = the curve of the stick
+    nxrt::hook_add_inline(main_base + 0x2bc5d4, [](::Ctx* c, uint64_t, void*) {
+        std::lock_guard<std::mutex> lk(g_field.mu);
+        g_field.yaw_per_step = c->v[0].f[0];
+        c->v[8].f[0] = take_waiting_turn(g_field.waiting_x, c->v[8].f[0]);
+        g_field.by_stick.yaw = angle_between(0.0f, g_field.by_stick.yaw + c->v[8].f[0] * g_field.steps * g_field.yaw_per_step);
+    });
+    nxrt::hook_add_inline(main_base + 0x2bc608, [](::Ctx* c, uint64_t, void*) {
+        std::lock_guard<std::mutex> lk(g_field.mu);
+        g_field.pitch_per_step = c->v[0].f[0];
+        c->v[10].f[0] = take_waiting_turn(g_field.waiting_y, c->v[10].f[0]);
+        const nxrt::extras::FrameWarpOrbit o = read_field_orbit(c->x[19]);
+        g_field.by_stick.pitch += within_pitch_limits(o, o.pitch + c->v[10].f[0] * g_field.steps * g_field.pitch_per_step) - o.pitch;
+    });
+    const bool ui_hooks_armed = g_uw_w != 0;
+    if (!ui_hooks_armed) {
+        g_uw_edges = false;
+        arm_world_ui(main_base);
+    }
+    NXLOG_I("xc3", "the field camera turns in every picture");
+    if (nxrt::extras::framewarp_requested()) arm_frame_warp_camera(main_base);
+}
+
+static void arm_ns2_camera_aspect(uint64_t main_base, float aspect) {
+    g_ns2_camera_aspect = aspect;
+    nxrt::hook_add_entry(main_base + 0x11f8950, [](::Ctx* c, uint64_t, void*) -> int {
+        const uint64_t params = c->x[1];
+        if (!params || !nxrt::mem::is_mapped(params + 4, 4)) return 0;
+        const float aspect = guest_load<float>(params + 4);
+        if (!is_console_aspect(aspect)) return 0;
+        guest_store<float>(params + 4, g_ns2_camera_aspect);
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed))
+            NXLOG_I("xc3", "ultrawide: camera aspect %.4f -> %.4f", aspect, g_ns2_camera_aspect);
+        return 0;
+    });
+    nxrt::hook_add_entry(main_base + 0x11fec50, [](::Ctx* c, uint64_t, void*) -> int {
+        if (!c->x[1] || !nxrt::mem::is_mapped(c->x[1] + 0x40, 8)) return 0;
+        const uint64_t camera = guest_load<uint64_t>(c->x[1] + 0x40);
+        if (!camera || !nxrt::mem::is_mapped(camera + 0x424, 4)) return 0;
+        if (is_console_aspect(guest_load<float>(camera + 0x424))) guest_store<float>(camera + 0x424, g_ns2_camera_aspect);
+        return 0;
+    });
+}
+
+static void arm_xc3_ns2_ultrawide(uint64_t main_base) {
+    if (!ns2_builtin_patches_present(main_base)) {
+        NXLOG_I("xc3", "ultrawide: main has no built-in patches (Set up applies them to 3.0.0); UI fit off");
+        return;
+    }
+    unsigned w = 0, h = 0;
+    const char* src = "";
+    if (!ns2_uw_frame(&w, &h, &src)) {
+        NXLOG_I("xc3", "ultrawide: off ([xc3] ultrawide = %s)", nxrt::config_get_str("xc3", "ultrawide", "auto").c_str());
+        return;
+    }
+    const float k = (16.0f / 9.0f) * static_cast<float>(h) / static_cast<float>(w);
+    if (k >= 0.99f) {
+        NXLOG_I("xc3", "ultrawide: %ux%u (%s) is not wider than 16:9; UI fit off", w, h, src);
+        return;
+    }
+    if (!ns2_patch_resolution_table(main_base, w, h)) return;
+    nxrt::gfx::tuning().uw_base_w.store(static_cast<int>(w), std::memory_order_relaxed);
+    nxrt::gfx::tuning().uw_base_h.store(static_cast<int>(h), std::memory_order_relaxed);
+    g_uw_w = w;
+    g_uw_h = h;
+    g_uw_k = k;
+    g_uw_edges = nxrt::config_get_bool("xc3", "uw_ui_edges", true);
+    g_uw_trace = std::getenv("XC3_UW_TRACE") != nullptr ? 1 : 0;
+    arm_world_ui(main_base);
+    arm_ns2_camera_aspect(main_base, static_cast<float>(w) / static_cast<float>(h));
+    NXLOG_I("xc3", "ultrawide: UI fit armed for %ux%u from the %s (k %.4f, 1/k %.4f, HUD to the edges %s)", w, h, src, k, 1.0f / k,
+            g_uw_edges ? "on" : "off");
+}
+
+// ---- graphics options (ported from jmars125/xc3-recomp PR 151) ---------------------------------------------------------------
+// [xc3] keys read at start; each is the game's own look by default, and a hook is registered only when its option changes it. The sites
+// are in xc3/sites/sites-main.txt ("Graphics options"); the Switch 1 patches they replace are in PR 151's recomp/patches-upd.txt.
+
+// Max LOD: a map record is {metadata, radius, id}, 12 bytes. An ordinary mesh (both ids >= 0, radius > 0) selects and fades with the outer
+// radius of its group's last record, so a shorter terminal radius cannot shrink its range. rec points at the record's id.
+static void widen_record_radius(Ctx* c, uint64_t rec, uint32_t remaining, int radius_reg) {
+    const uint64_t last = rec + static_cast<uint64_t>(remaining - 1u) * 12u;
+    const int32_t ids = guest_load<int32_t>(last) | guest_load<int32_t>(rec);
+    const float radius = c->v[radius_reg].f[0];
+    if (ids >= 0 && radius > 0.0f) c->v[radius_reg].f[0] = std::fmax(guest_load<float>(last - 4), radius);
+}
+
+// Max LOD: multi-mesh groups with a positive projected area take the close-up area; single parts keep their authored threshold.
+static void lod_group_area(Ctx* c, uint64_t, void*) {
+    const int32_t mesh_count = guest_load<int32_t>(c->x[19] + 8);
+    if (mesh_count - 1 > 0 && c->v[2].f[0] > 0.0f) c->v[2].f[0] = 16.0f;
+}
+
+// Draw, enemy and grass distance ([xc3] draw_distance, enemy_distance, grass_distance), set once at start.
+struct Distances {
+    float geometry_inv_sq = 1.0f, geometry = 1.0f, grass = 1.0f, enemy_inv_sq = 1.0f, enemy_inv = 1.0f;
+    uint32_t enemy_budget = 70;   // enemies and NPCs at once
+};
+static Distances g_distances;
+
+// The flags of cmp w, #imm, for a hook before the branch that reads them (the lifted code keeps NZCV in the Ctx).
+static void set_compare_flags(Ctx* c, uint32_t lhs, uint32_t rhs) {
+    const uint32_t diff = lhs - rhs;
+    c->N = diff >> 31;
+    c->Z = diff == 0 ? 1u : 0u;
+    c->C = lhs >= rhs ? 1u : 0u;
+    c->V = ((lhs ^ rhs) & (lhs ^ diff)) >> 31;
+}
+
+// PopBudgetManager registration with all 192 slots taken (x8, the free count, is 0): the farthest idle spawner (no live actors, not
+// active, allowed or disabled) gives its slot to the incoming one when it is strictly farther. Active groups keep their handles.
+static void pop_register_full(Ctx* c, uint64_t, void*) {
+    constexpr uint64_t kSlots = 192, kOrder = 0x3c20, kCount = 0x3ce0, kFreeList = 0x3ce8, kFreeCount = 0x3da8, kPlayer = 0x3dc0;
+    if (c->x[8] != 0) return;
+    const uint64_t manager = c->x[0], info = c->x[1];
+    if (!manager || !info) return;
+    const float px = guest_load<float>(manager + kPlayer), py = guest_load<float>(manager + kPlayer + 4), pz = guest_load<float>(manager + kPlayer + 8);
+    if (px == 0.0f && py == 0.0f && pz == 0.0f) return;   // the table filled before the player position was set
+    const uint8_t type = guest_load<uint8_t>(info + 0x11);
+    float incoming = 0.0f;
+    if (type != 5) {
+        const float dx = guest_load<float>(info) - px, dy = guest_load<float>(info + 4) - py, dz = guest_load<float>(info + 8) - pz;
+        const float weight = type < 16 ? guest_load<float>(g_main_base + 0x14ea3dc + type * 4u) : 1.0f;
+        incoming = (dx * dx + dy * dy + dz * dz) * weight;
+    }
+    const uint64_t active = guest_load<uint64_t>(manager + kCount);
+    if (active == 0 || active > kSlots) return;
+    for (uint64_t k = 0; k < active; ++k) {   // the order is by score, farthest first
+        const uint8_t slot = guest_load<uint8_t>(manager + kOrder + k);
+        if (slot >= kSlots) continue;
+        const uint64_t entry = manager + slot * 0x50ull;
+        if (!(guest_load<float>(entry + 0x44) > incoming)) break;
+        const bool busy = guest_load<uint8_t>(entry + 0x48) || guest_load<uint8_t>(entry + 0x4c) || guest_load<uint8_t>(entry + 0x4d) ||
+                          guest_load<uint64_t>(entry + 0x50) != guest_load<uint64_t>(entry + 0x58);
+        if (busy) continue;
+        guest_store<uint32_t>(entry + 0x40, 0xffffffu);
+        std::memset(reinterpret_cast<void*>(entry + 0x48), 0, 7);   // the previous owner's age and retirement flags, as the guest's recycle path
+        uint8_t* order = reinterpret_cast<uint8_t*>(manager + kOrder);
+        std::memmove(order + k, order + k + 1, static_cast<size_t>(active - 1 - k));
+        guest_store<uint64_t>(manager + kCount, active - 1);
+        guest_store<uint8_t>(manager + kFreeList, slot);
+        guest_store<uint64_t>(manager + kFreeCount, 1);
+        c->x[8] = 1;
+        return;
+    }
+}
+
+// A grass draw count the game just stored as u16: 65535 when the sum it came from no longer fits, instead of the wrapped value.
+static void saturate_u16_count(uint64_t sum, uint64_t address) {
+    if (static_cast<uint32_t>(sum) > 0xffffu) guest_store<uint16_t>(address, 0xffffu);
+}
+
+static thread_local uint64_t g_oom_size = 0, g_oom_tag = 0;
+
+static void log_guest_oom(uint64_t descriptor, uint64_t size, uint64_t tag_address) {
+    static std::atomic<unsigned> count{0};
+    const unsigned n = ++count;
+    if (n > 16) return;
+    char tag[64] = "?";
+    if (tag_address && nxrt::mem::is_mapped(tag_address, sizeof tag - 1)) {
+        std::memcpy(tag, reinterpret_cast<const void*>(tag_address), sizeof tag - 1);
+        tag[sizeof tag - 1] = 0;
+    }
+    NXLOG_W("xc3", "guest heap out of memory #%u (descriptor 0x%llx, %llu bytes, tag %.48s)", n, static_cast<unsigned long long>(descriptor),
+            static_cast<unsigned long long>(size), tag);
+}
+
+static void arm_distances(uint64_t main_base) {
+    const float draw = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "draw_distance", 1.0), 0.5, 10.0));
+    const float enemy = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "enemy_distance", 1.0), 0.5, 3.0));
+    const float grass = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "grass_distance", 1.0), 0.5, 10.0));
+    g_distances.geometry_inv_sq = 1.0f / (draw * draw);
+    g_distances.geometry = draw;
+    g_distances.grass = grass;
+    g_distances.enemy_inv_sq = 1.0f / (enemy * enemy);
+    g_distances.enemy_inv = 1.0f / enemy;
+    g_distances.enemy_budget = enemy > 1.0f ? static_cast<uint32_t>(70.0f * enemy + 0.5f) : 70u;
+
+    // always, for the larger tables the static patches made: a full spawner table, a full contact pool, grass counts, guest heap failures
+    nxrt::hook_add_inline(main_base + 0xcbb7c4, pop_register_full);
+    const auto contact_capacity = [](Ctx* c, uint64_t, void*) {
+        if ((c->x[0] & 1) && guest_load<int32_t>(c->x[21] + 0x3544) <= 0) c->x[0] = 0;   // the optional contact is skipped
+    };
+    nxrt::hook_add_inline(main_base + 0x1aa28, contact_capacity);
+    nxrt::hook_add_inline(main_base + 0x1aa4c, contact_capacity);
+    nxrt::hook_add_inline(main_base + 0x10259d0, [](Ctx* c, uint64_t, void*) {
+        if (static_cast<uint32_t>(c->x[8]) > 0xffffu) c->x[8] = 0xffffu;
+    });
+    nxrt::hook_add_inline(main_base + 0x1027de4, [](Ctx* c, uint64_t, void*) { saturate_u16_count(c->x[10], c->x[8]); });
+    nxrt::hook_add_inline(main_base + 0x1027e00, [](Ctx* c, uint64_t, void*) { saturate_u16_count(c->x[9], c->x[8]); });
+    nxrt::hook_add_inline(main_base + 0x10283cc, [](Ctx* c, uint64_t, void*) { saturate_u16_count(c->x[14], c->x[12]); });
+    nxrt::hook_add_inline(main_base + 0x10283dc, [](Ctx* c, uint64_t, void*) { saturate_u16_count(c->x[13], c->x[15]); });
+    nxrt::hook_add_inline(main_base + 0x1486388, [](Ctx* c, uint64_t, void*) {   // both unlocked failure paths pass here
+        g_oom_size = c->x[1];
+        g_oom_tag = c->x[3];
+    });
+    nxrt::hook_add_inline(main_base + 0x14863bc, [](Ctx* c, uint64_t, void*) { log_guest_oom(c->x[24], g_oom_size, g_oom_tag); });
+    nxrt::hook_add_inline(main_base + 0x14865f8, [](Ctx* c, uint64_t, void*) { log_guest_oom(c->x[24], c->x[22], c->x[21]); });
+
+    if (draw != 1.0f) {
+        const auto v0 = [](Ctx* c, uint64_t, void*) { c->v[0].f[0] *= g_distances.geometry_inv_sq; };
+        const auto v1 = [](Ctx* c, uint64_t, void*) { c->v[1].f[0] *= g_distances.geometry_inv_sq; };
+        for (const uint64_t site : {0x1041f38ull, 0x10e58f4ull, 0x10e7f44ull, 0x10e813cull, 0x10e6cc8ull}) nxrt::hook_add_inline(main_base + site, v1);
+        for (const uint64_t site : {0x1042858ull, 0x10e59dcull, 0x10e5ad8ull, 0x10e5bd4ull}) nxrt::hook_add_inline(main_base + site, v0);
+        nxrt::hook_add_inline(main_base + 0x1043740, [](Ctx* c, uint64_t, void*) {   // fadd v0.2s, v1.2s, v0.2s
+            c->v[1].f[0] *= g_distances.geometry_inv_sq;
+            c->v[0].f[0] *= g_distances.geometry_inv_sq;
+        });
+        nxrt::hook_add_inline(main_base + 0x1046620, [](Ctx* c, uint64_t, void*) {   // fadd v1.2s, v2.2s, v1.2s
+            c->v[2].f[0] *= g_distances.geometry_inv_sq;
+            c->v[1].f[0] *= g_distances.geometry_inv_sq;
+        });
+        nxrt::hook_add_inline(main_base + 0x10c8d4c, [](Ctx* c, uint64_t, void*) { c->v[1].f[0] *= g_distances.geometry; });
+    }
+    if (grass != 1.0f) {
+        const auto v0 = [](Ctx* c, uint64_t, void*) { c->v[0].f[0] *= g_distances.grass; };
+        const auto v10 = [](Ctx* c, uint64_t, void*) { c->v[10].f[0] *= g_distances.grass; };
+        nxrt::hook_add_inline(main_base + 0x101e9a4, v0);
+        nxrt::hook_add_inline(main_base + 0x1025dec, v0);
+        nxrt::hook_add_inline(main_base + 0x1025fb4, v10);
+        nxrt::hook_add_inline(main_base + 0x1026314, v10);
+        nxrt::hook_add_inline(main_base + 0x101eed4, [](Ctx* c, uint64_t, void*) { c->v[8].f[0] *= g_distances.grass; });
+        nxrt::hook_add_inline(main_base + 0x1022dd4, [](Ctx* c, uint64_t, void*) {   // fmov s8, w13 on the default path: 50.0
+            const float radius = 50.0f * g_distances.grass;
+            uint32_t bits;
+            std::memcpy(&bits, &radius, sizeof bits);
+            c->x[13] = bits;
+        });
+    }
+    if (enemy != 1.0f) {
+        nxrt::hook_add_inline(main_base + 0x3c050, [](Ctx* c, uint64_t, void*) { c->v[0].f[0] *= g_distances.enemy_inv; });
+        nxrt::hook_add_inline(main_base + 0x56e7ac, [](Ctx* c, uint64_t, void*) { c->v[2].f[0] *= g_distances.enemy_inv_sq; });
+        nxrt::hook_add_inline(main_base + 0x56e83c, [](Ctx* c, uint64_t, void*) { c->v[1].f[0] *= g_distances.enemy_inv; });
+        nxrt::hook_add_inline(main_base + 0x10305c8, [](Ctx* c, uint64_t, void*) { c->v[2].f[0] *= g_distances.enemy_inv_sq; });
+    }
+    if (g_distances.enemy_budget != 70u) {
+        nxrt::hook_add_inline(main_base + 0xcbb604, [](Ctx* c, uint64_t, void*) {
+            c->x[8] = (std::max)(g_distances.enemy_budget, static_cast<uint32_t>(c->x[22]));
+        });
+        nxrt::hook_add_inline(main_base + 0xcbb690, [](Ctx* c, uint64_t, void*) {
+            set_compare_flags(c, static_cast<uint32_t>(c->x[16]), g_distances.enemy_budget);
+        });
+        const auto above_budget_w16 = [](Ctx* c, uint64_t, void*) {
+            set_compare_flags(c, static_cast<uint32_t>(c->x[16]), g_distances.enemy_budget + 1);
+        };
+        for (const uint64_t site : {0xcbb6c4ull, 0xcbb6f0ull, 0xcbb72cull}) nxrt::hook_add_inline(main_base + site, above_budget_w16);
+        nxrt::hook_add_inline(main_base + 0xcbb770, [](Ctx* c, uint64_t, void*) {
+            set_compare_flags(c, static_cast<uint32_t>(c->x[11]), g_distances.enemy_budget + 1);
+        });
+    }
+    NXLOG_I("xc3", "distances: geometry %.2fx, enemies and NPCs %.2fx (budget %u), grass %.2fx", draw, enemy, g_distances.enemy_budget, grass);
+}
+
+// [xc3] sharpening: the game's post pass sharpens the 3D picture by a strength from its render settings (RTmgr+0x148, one float per
+// dynamic-resolution level), read into s8 by main+0x10a8a80. At main+0x10a8b08 a strength above 0 turns the ENABLE_SHARPEN variant
+// on, and the pass's uniform block gets (1 + 4 * strength, strength); both read s8 (callee-saved) from here on.
+static float g_sharpening = 1.0f;
+
+// The menus' frosted panels (main+0x116e960) shrink the whole window picture into a 256x256 target (the object at +0x10, created by
+// the call returning to main+0x116ea44) with five filtered taps per texel, blur it into a second 256x256 target and draw that. Five
+// taps cover the console's 1920x1080 window; a larger window leaves most of its pixels unread, and text and edges show through the
+// frost as blocks. The shrink target is drawn at the window's size against 1920x1080 (2x at 3440x1440): the blur reads it filtered
+// at 256x256, so it gets the average of every 2x2.
+static void arm_ui_blur_supersample(uint64_t main_base) {
+    uint32_t word = 0;
+    if (nxrt::mem::is_mapped(main_base + 0x116ea40, 4)) std::memcpy(&word, reinterpret_cast<const void*>(main_base + 0x116ea40), 4);
+    if (word != 0x97f8f030u) {
+        NXLOG_W("xc3", "ui blur: main+0x116ea40 is not the 3.0.0 blur target creation: left at its size");
+        return;
+    }
+    const std::string am = nxrt::config_get_str("am", "resolution", "");
+    const size_t x = am.find_first_of("xX");
+    const double w = x == std::string::npos ? 0.0 : std::atof(am.c_str());
+    const double h = x == std::string::npos ? 0.0 : std::atof(am.c_str() + x + 1);
+    const float factor = w > 0 && h > 0 ? static_cast<float>(std::round(std::sqrt(w * h / (1920.0 * 1080.0)))) : 1.0f;
+    if (factor <= 1.0f) return;
+    nxrt::gfx::tuning().supersample.store(factor, std::memory_order_relaxed);
+    nxrt::gfx::tuning().supersample_pc.store(main_base + 0x116ea44, std::memory_order_relaxed);
+    NXLOG_I("xc3", "ui blur: the menus' shrunk window copy is drawn at %.0fx its 256x256 for a %s window", static_cast<double>(factor), am.c_str());
+}
+
+static void arm_graphics_options(uint64_t main_base) {
+    arm_distances(main_base);
+    arm_ui_blur_supersample(main_base);
+    std::string armed;
+    const auto note = [&](const char* name) { armed += armed.empty() ? name : std::string(", ") + name; };
+
+    if (!nxrt::config_get_bool("xc3", "motion_blur", true)) {
+        nxrt::hook_add_entry(main_base + 0x10b4000, [](Ctx*, uint64_t, void*) -> int { return 1; });   // the velocity blur gather pass
+        note("motion blur off");
+    }
+    if (!nxrt::config_get_bool("xc3", "screen_effects", true)) {
+        // Event data's "screen_effects" list stays empty (the parser's own result for an absent key); "special_shaders" still parses.
+        nxrt::hook_add_entry(main_base + 0xdb4c70, [](Ctx* c, uint64_t, void*) -> int {
+            if (c->x[30] != g_main_base + 0xd3bad4) return 0;
+            const uint64_t result = c->x[8];
+            const uint8_t present = 1;
+            const uint64_t empty = 0;
+            std::memcpy(reinterpret_cast<void*>(result), &present, sizeof present);
+            std::memcpy(reinterpret_cast<void*>(result + 8), &empty, sizeof empty);
+            return 1;
+        });
+        note("event screen effects off");
+    }
+    if (!nxrt::config_get_bool("xc3", "depth_of_field", true)) {
+        nxrt::hook_add_entry(main_base + 0x1094360, [](Ctx*, uint64_t, void*) -> int { return 1; });
+        note("depth of field off");
+    } else if (nxrt::config_get_bool("xc3", "sharp_depth_of_field", false)) {
+        // the circle-of-confusion pass: no 0.5 floor on the radius and no half-texel offset
+        nxrt::hook_add_inline(main_base + 0x1097a38, [](Ctx* c, uint64_t, void*) {
+            for (float& lane : c->v[10].f) lane = 0.0f;
+        });
+        note("sharp depth of field");
+    }
+    g_sharpening = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "sharpening", 1.0), 0.0, 2.0));
+    if (g_sharpening != 1.0f) {
+        nxrt::hook_add_inline(main_base + 0x10a8b08, [](Ctx* c, uint64_t, void*) { c->v[8].f[0] *= g_sharpening; });
+        note(g_sharpening == 0.0f ? "sharpening off" : "sharpening scaled");
+    }
+    if (nxrt::config_get_bool("xc3", "max_lod", false)) {
+        nxrt::hook_add_inline(main_base + 0x10c9054, lod_group_area);
+        nxrt::hook_add_inline(main_base + 0x10c9148, lod_group_area);
+        nxrt::hook_add_inline(main_base + 0x10e5cd8, [](Ctx* c, uint64_t, void*) {
+            widen_record_radius(c, c->x[24], static_cast<uint32_t>(c->x[27]) - static_cast<uint32_t>(c->x[23]), 9);
+        });
+        nxrt::hook_add_inline(main_base + 0x1042944, [](Ctx* c, uint64_t, void*) {
+            widen_record_radius(c, c->x[25], static_cast<uint32_t>(c->x[28]) - static_cast<uint32_t>(c->x[24]), 9);
+        });
+        nxrt::hook_add_inline(main_base + 0x10e5adc, [](Ctx* c, uint64_t, void*) {   // terrain prepass: x13 is the record base here
+            const uint32_t group = guest_load<uint32_t>(c->x[15] + 0x5c);
+            const uint64_t table = guest_load<uint64_t>(c->x[20] + 0x30);
+            const int32_t count = (std::max)(guest_load<int32_t>(table + static_cast<uint64_t>(group) * 8 + 4), 1);
+            widen_record_radius(c, c->x[13] + 8, static_cast<uint32_t>(count), 1);
+        });
+        nxrt::hook_add_inline(main_base + 0x10e7f58, [](Ctx* c, uint64_t, void*) {
+            widen_record_radius(c, c->x[13], static_cast<uint32_t>(c->x[9]), 2);
+        });
+        nxrt::hook_add_inline(main_base + 0x10e8150, [](Ctx* c, uint64_t, void*) {
+            widen_record_radius(c, c->x[13], static_cast<uint32_t>(c->x[10]), 2);
+        });
+        nxrt::hook_add_inline(main_base + 0x10e6d30, [](Ctx* c, uint64_t, void*) {
+            widen_record_radius(c, c->x[28], static_cast<uint32_t>(c->x[26]), 0);
+        });
+        nxrt::hook_add_inline(main_base + 0x1043748, [](Ctx* c, uint64_t, void*) {
+            widen_record_radius(c, c->x[21], static_cast<uint32_t>(c->x[8]), 1);
+        });
+        nxrt::hook_add_inline(main_base + 0x1046628, [](Ctx* c, uint64_t, void*) {
+            widen_record_radius(c, c->x[20], static_cast<uint32_t>(c->x[8]), 2);
+        });
+        note("max LOD");
+    }
+    if (nxrt::config_get_bool("xc3", "better_shadows", false)) {
+        // PR 151 leaves these raw bits in s0 / s1 for the ucvtf that follows: half sizes far larger, texel sizes near zero (a tighter filter)
+        nxrt::hook_add_inline(main_base + 0x10f359c, [](Ctx* c, uint64_t, void*) {
+            c->v[0].u32[0] = 0x43b40000u;
+            c->v[1].u32[0] = 0x43340000u;
+        });
+        nxrt::hook_add_inline(main_base + 0x109f488, [](Ctx* c, uint64_t, void*) { c->v[1].f[0] = 0.125f; });   // cascade bounds: tan(fov / 8)
+        note("better shadows");
+    }
+    // Shadow distance (1..4): the cascades cover that much more (the game rebuilds a cascade whose extent moved), characters cast that much
+    // farther, and props cast down to 1/distance of their radius cutoff.
+    static float shadow_distance = 1.0f;
+    shadow_distance = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "shadow_distance", 1.0), 1.0, 4.0));
+    if (shadow_distance > 1.0f) {
+        const auto scale_s2 = [](Ctx* c, uint64_t, void*) { c->v[2].f[0] *= shadow_distance; };
+        for (const uint64_t cascade_extent : {0x1083dccull, 0x1083eccull, 0x1083fccull}) nxrt::hook_add_inline(main_base + cascade_extent, scale_s2);
+        nxrt::hook_add_inline(main_base + 0x10a0b18, [](Ctx* c, uint64_t, void*) { c->v[0].f[0] *= shadow_distance; });
+        const auto scale_cutoff = [](Ctx* c, uint64_t, void*) { c->v[1].f[0] /= shadow_distance; };
+        for (const uint64_t cutoff : {0x10359e8ull, 0x10359f4ull, 0x1035ce0ull}) nxrt::hook_add_inline(main_base + cutoff, scale_cutoff);
+        note("shadow distance");
+    }
+    // Shadow resolution (1, 2 or 4): the renderer makes the shadow maps that many times larger (gfx::tuning().shadow_map_scale), and the
+    // deferred shadow resolve's texel offsets and sizes follow; above 1 the screen-space shadow buffer is full resolution too.
+    static float shadow_resolution = 1.0f;
+    const int64_t resolution = nxrt::config_get_int("xc3", "shadow_resolution", 1);
+    shadow_resolution = resolution >= 4 ? 4.0f : resolution >= 2 ? 2.0f : 1.0f;
+    if (shadow_resolution > 1.0f) {
+        nxrt::gfx::tuning().shadow_map_scale.store(static_cast<int>(shadow_resolution), std::memory_order_relaxed);
+        nxrt::hook_add_inline(main_base + 0x107e43c, [](Ctx* c, uint64_t, void*) { c->v[0].f[0] *= shadow_resolution; });   // gOfs1
+        nxrt::hook_add_inline(main_base + 0x107e4b0, [](Ctx* c, uint64_t, void*) { c->v[1].f[0] *= shadow_resolution; });   // gOfs2
+        nxrt::hook_add_inline(main_base + 0x107e724, [](Ctx* c, uint64_t, void*) {   // gShwTexSize: 8 floats at x2
+            for (uint64_t i = 0; i < 8; ++i) {
+                const uint64_t at = c->x[2] + i * 4;
+                const float size = guest_load<float>(at) * shadow_resolution;
+                std::memcpy(reinterpret_cast<void*>(at), &size, sizeof size);
+            }
+        });
+        nxrt::hook_add_inline(main_base + 0x107f38c, [](Ctx* c, uint64_t, void*) { c->v[0].f[0] *= shadow_resolution; });   // fallback PCF
+        note(resolution >= 4 ? "shadow resolution x4" : "shadow resolution x2");
+    }
+    if (shadow_resolution > 1.0f || nxrt::config_get_bool("xc3", "full_res_shadow_mask", false)) {
+        nxrt::hook_add_entry(main_base + 0x107a130, [](Ctx* c, uint64_t, void*) -> int {
+            c->x[0] = 0;   // the full-resolution screen-space shadow receive buffer
+            return 1;
+        });
+        note("full-resolution shadow mask");
+    }
+    NXLOG_I("xc3", "graphics options: %s", armed.empty() ? "the game's own" : armed.c_str());
 }
 
 // ---- native resolution override (3.0.1) -------------------------------------------------------------------------------------
@@ -2510,20 +4052,54 @@ static void arm_period_probe(uint64_t main_base) {
     }).detach();
 }
 
-// [xc3] frame_boundary = 1 (default true): drive play-mode frame pacing and low-latency markers
-// from retail 3.0.1 ml::DevGraphNx::renderSyncSys (main+0xb8eaa0; 60 Hz, 1:1 with present).
+// [xc3] frame_boundary: the frame limiter and the low-latency modes wait where a game frame starts, before the game reads its input.
 static void arm_frame_boundary(uint64_t main_base) {
     if (!nxrt::config_get_bool("xc3", "frame_boundary", true)) return;
-    static std::atomic<bool> first{false};
-    const uint32_t h = nxrt::hook_add_entry(main_base + 0xb8eaa0, [](Ctx *c, uint64_t, void *) -> int {
-        if (!first.exchange(true, std::memory_order_relaxed)) {
-            NXLOG_I("xc3", "frame_boundary: first boundary tick at main+0xb8eaa0 (lr=0x%llx)",
-                    static_cast<unsigned long long>(c->x[30]));
-        }
+    const bool is_300 = has_code({{main_base + 0x148d400, 0xd503237fu}, {main_base + 0x148d404, 0xa9bd7bfdu}, {main_base + 0x148d408, 0xa90157f6u}});
+    if (!is_300 && !xc3_main_sites_enabled()) return;
+    const uint64_t frame_loop = main_base + (is_300 ? 0x148d400ull : 0xb8eaa0ull);
+    const uint32_t hook = nxrt::hook_add_entry(frame_loop, [](Ctx *, uint64_t, void *) -> int {
         nxrt::play::frame_boundary_tick();
+        add_field_turn_of_frame();
         return 0;
     });
-    NXLOG_I("xc3", "frame_boundary = 1: armed at main+0xb8eaa0 (hook %u)", h);
+    NXLOG_I("xc3", "frame boundary: armed at main+0x%llx (hook %u)", static_cast<unsigned long long>(frame_loop - main_base), hook);
+}
+
+// The game submits and presents a recorded picture at the start of its next frame. Here it does so as soon as the recording ends.
+static bool g_presented_at_once = false, g_presents_now = false;
+static nxrt::GuestFn g_submit_and_present = nullptr;
+
+static void arm_present_at_once(uint64_t main_base) {
+    const bool is_300 = has_code({{main_base + 0xfba990, 0xd503237fu}, {main_base + 0xfba9d0, 0xf9423ed6u}, {main_base + 0x143ca88, 0xf9400280u}});
+    if (!is_300) return;
+    g_submit_and_present = nxrt::fn_lookup(main_base + 0xfba990);
+    if (!g_submit_and_present) return;
+    nxrt::hook_add_entry(main_base + 0xfba990, [](::Ctx* c, uint64_t, void*) -> int {
+        const bool done = g_presented_at_once;
+        g_presented_at_once = false;
+        const bool starts_a_picture = done || !g_presents_now;
+        const uint64_t display = c->x[0];
+        if (starts_a_picture) turn_blended_camera(c);
+        c->x[0] = display;
+        return done ? 1 : 0;
+    });
+    nxrt::hook_add_inline(main_base + 0x143ca88, [](::Ctx* c, uint64_t, void*) {
+        const uint64_t graphics = guest_load<uint64_t>(g_main_base + 0x1b0ca30);
+        const uint64_t display = graphics ? guest_load<uint64_t>(graphics + 0x6020) : 0;
+        if (!display) return;
+        // @invariant the function presents the command set recorded before the current one: the index says the current one is past
+        const uint64_t recording_set = guest_load<uint64_t>(g_main_base + 0x1ae9478);
+        const uint32_t recorded = guest_load<uint32_t>(recording_set);
+        guest_store<uint32_t>(recording_set, recorded == 0 ? 1 : 0);
+        c->x[0] = display;
+        g_presents_now = true;
+        g_submit_and_present(c);
+        g_presents_now = false;
+        guest_store<uint32_t>(recording_set, recorded);
+        g_presented_at_once = true;
+    });
+    NXLOG_I("xc3", "a picture is presented as soon as it is recorded");
 }
 
 // ---- graphics object scan (diagnostic, HANDOVER 57) ---------------------------------------------------------------------------
@@ -3381,7 +4957,28 @@ static void arm_ns2_mem_probe(uint64_t main_base) {
 // The release split (upstream's fefw_rt.dll / fefw_stub.cpp): the runtime and this boot code live in a DLL and
 // the player's exe only hands it the process. Built with XC3_RT_DLL the entry is exported under a C name so the
 // stub can find it; without the define this is still the exe entry it always was.
-static bool run_shader_prepare(bool interactive, bool force, const std::string& programs_file, bool* cancelled = nullptr) {
+// One black frame; the overlay draws its shader progress bar on top.
+static void present_progress_frame(nxrt::gfx::Renderer& renderer) {
+    nxrt::gfx::FrameInfo frame;
+    const bool began = renderer.begin_frame(&frame);
+    if (!began) return;
+    VkRenderingAttachmentInfo target = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    target.imageView = frame.view;
+    target.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    target.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    target.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo pass = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+    pass.renderArea = {{0, 0}, frame.extent};
+    pass.layerCount = 1;
+    pass.colorAttachmentCount = 1;
+    pass.pColorAttachments = &target;
+    vkCmdBeginRendering(frame.cmd, &pass);
+    vkCmdEndRendering(frame.cmd);
+    renderer.end_frame();
+}
+
+static bool run_shader_prepare(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer, bool interactive, bool force, const std::string& programs_file,
+                               bool* cancelled = nullptr) {
     if (cancelled) *cancelled = false;
     nxrt::nvn::ShaderPrepareOptions o;
     o.programs_file = programs_file;
@@ -3423,9 +5020,12 @@ static bool run_shader_prepare(bool interactive, bool force, const std::string& 
     if (!interactive) {
         run_body();
     } else {
+        nxrt::gfx::Overlay::Context context;
+        context.device = &device;
+        context.renderer = &renderer;
+        const std::unique_ptr<nxrt::gfx::Overlay> overlay = nxrt::gfx::Overlay::create(context);
+        if (overlay) overlay->install_on_renderer();
         std::thread worker(run_body);
-        uint64_t shown_done = ~0ull;
-        bool title_changed = false;
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return finished.load(std::memory_order_acquire); });
@@ -3436,20 +5036,15 @@ static bool run_shader_prepare(bool interactive, bool force, const std::string& 
             if (nxrt::platform::quit_requested()) stop.store(true, std::memory_order_relaxed);
             const uint64_t d = done.load(std::memory_order_relaxed);
             const uint64_t t = total.load(std::memory_order_relaxed);
-            if (t > 0 && d != shown_done) {
-                shown_done = d;
-                title_changed = true;
-                char buf[160];
-                const int pct = static_cast<int>(d * 100 / t);
-                std::snprintf(buf, sizeof buf, "%s - Preparing Shaders %d%% (%llu / %llu)", nxrt::game::info().title, pct,
-                              static_cast<unsigned long long>(d), static_cast<unsigned long long>(t));
-                nxrt::platform::set_window_title(buf);
-            }
+            nxrt::gfx::set_shader_backlog(nxrt::gfx::ShaderWork::Preparation, static_cast<int>(t - d));
+            present_progress_frame(renderer);
             std::unique_lock<std::mutex> lk(mu);
-            cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return finished.load(std::memory_order_acquire); });
+            cv.wait_for(lk, std::chrono::milliseconds(33), [&] { return finished.load(std::memory_order_acquire); });
         }
         worker.join();
-        if (title_changed) nxrt::platform::set_window_title(nxrt::game::info().title);
+        nxrt::gfx::set_shader_backlog(nxrt::gfx::ShaderWork::Preparation, 0);
+        device.wait_idle();
+        renderer.set_overlay_hook({});
     }
 
     if (cancelled) *cancelled = res.cancelled;
@@ -3481,6 +5076,48 @@ static bool run_shader_prepare(bool interactive, bool force, const std::string& 
         }
     }
     return !res.cancelled && res.failed == 0;
+}
+
+// A save written by the Switch 1 version (header format 9 or 10) is read in place: the game upgrades a save only when it
+// *writes* one, which happens when the game is saved, never at boot. Its Event Theater then waits forever on "Loading..."
+// for replay data that only a save written by this version carries (2026-12-12: a 100% Switch 1 save in the slot the
+// title loads stalled the theater, while the same save re-saved once in game played; the runtime, the ini and the mods
+// were all innocent). Say it at start-up instead of letting a player meet an endless spinner.
+static void warn_legacy_saves() {
+    namespace stdfs = std::filesystem;
+    std::error_code ec;
+    const stdfs::path base = stdfs::u8path(nxrt::services::save_dir());
+    if (!stdfs::is_directory(base, ec)) return;
+    // Account saves live in <save_dir>/account/<id>/; older layouts put <id>/ directly under <save_dir>.
+    std::vector<stdfs::path> dirs;
+    const stdfs::path account = base / "account";
+    if (stdfs::is_directory(account, ec))
+        for (const auto& de : stdfs::directory_iterator(account, ec))
+            if (de.is_directory(ec)) dirs.push_back(de.path());
+    for (const auto& de : stdfs::directory_iterator(base, ec))
+        if (de.is_directory(ec) && de.path().filename() != "account") dirs.push_back(de.path());
+    unsigned warned = 0;
+    for (const stdfs::path& dir : dirs) {
+        for (const auto& de : stdfs::directory_iterator(dir, ec)) {
+            const std::string name = de.path().filename().string();
+            if (name.size() < 12 || name.compare(0, 7, "bf3game") != 0 || name.compare(name.size() - 4, 4, ".sav") != 0) continue;
+            std::FILE* f = std::fopen(de.path().string().c_str(), "rb");
+            if (!f) continue;
+            unsigned char h[8] = {};
+            const size_t got = std::fread(h, 1, sizeof h, f);
+            std::fclose(f);
+            if (got != sizeof h) continue;
+            // "6afa68b3" on disk, then the format as a little-endian u32.
+            const bool magic = h[0] == 0x6a && h[1] == 0xfa && h[2] == 0x68 && h[3] == 0xb3;
+            const uint32_t version = h[4] | (h[5] << 8) | (h[6] << 16) | (uint32_t(h[7]) << 24);
+            if (!magic || version >= 11) continue;
+            NXLOG_W("xc3", "save %s is format %u (written by the Switch 1 version). The game reads it in place and only "
+                    "upgrades a save when it writes one, and the Event Theater of a save this version has not written yet "
+                    "can wait on \"Loading...\" forever. Load that slot in game and save once to upgrade it",
+                    de.path().filename().string().c_str(), version);
+            if (++warned >= 6) return;
+        }
+    }
 }
 
 #ifdef XC3_RT_DLL
@@ -3524,6 +5161,7 @@ int main(int argc, char **argv) {
     nxrt::InitOptions opt;
     opt.log_path = logp;
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
+    warn_legacy_saves();
     // Load play settings BEFORE creating the window, Vulkan device/renderer and NVN back end (nxrt/play.h start-up order),
     // so controls.ini's HDR, low latency, keep_aspect, ASTC quality and windowed size all take effect at boot.
     nxrt::play::load();
@@ -3649,7 +5287,7 @@ int main(int argc, char **argv) {
         nxrt::FrameLimiter *frame_limiter = nxrt::play::limiter();
         g_frame_limiter = frame_limiter;
         const Xc3RenderIntent ri = resolve_xc3_render_intent();
-        if (ri.mode > 0 && !nxrt::config_has("gfx", "render_scale") && !nxrt::config_has("gfx", "output_scale")) {
+        if (ri.mode > 0 && xc3_main_sites_enabled() && !nxrt::config_has("gfx", "render_scale") && !nxrt::config_has("gfx", "output_scale")) {
             nxrt::gfx::tuning().game_handles_render_quality.store(true, std::memory_order_relaxed);
         }
         nxrt::nvn::BackendDesc bd;
@@ -3659,7 +5297,7 @@ int main(int argc, char **argv) {
         bd.keep_aspect = play_disp.keep_aspect;
         if (!nxrt::nvn::install_backend(bd)) die("NVN back end failed to start (see the log)");
         if (prepare_only) {
-            const bool ok = run_shader_prepare(false, force_prepare, programs_file);
+            const bool ok = run_shader_prepare(*gfx_device, *gfx_renderer, false, force_prepare, programs_file);
             nxrt::nvn::shutdown_backend();
             gfx_renderer.reset();
             gfx_device.reset();
@@ -3668,7 +5306,7 @@ int main(int argc, char **argv) {
         }
         if (!headless && nxrt::config_get_bool("nvn", "auto_prepare", true)) {
             bool prep_cancelled = false;
-            run_shader_prepare(true, force_prepare, programs_file, &prep_cancelled);
+            run_shader_prepare(*gfx_device, *gfx_renderer, true, force_prepare, programs_file, &prep_cancelled);
             if (prep_cancelled || nxrt::platform::quit_requested()) {
                 nxrt::nvn::shutdown_backend();
                 gfx_renderer.reset();
@@ -3684,7 +5322,7 @@ int main(int argc, char **argv) {
         po.window = !headless;
         po.overlay = !headless;
         // The external boundary is ticked by an XC3 main hook (arm_frame_boundary); without it play mode keeps its own clock.
-        po.external_frame_boundary = xc3_main_sites_enabled() && nxrt::config_get_bool("xc3", "frame_boundary", true);
+        po.external_frame_boundary = nxrt::config_get_bool("xc3", "frame_boundary", true);
         nxrt::play::start(po);
         if (!headless) {
             xc3::nav::init(kMainBase);
@@ -3817,9 +5455,10 @@ int main(int argc, char **argv) {
     nxrt::config_set("nvn", "gob_switch1", "1");
     // Pacing. The game steps its logic 30 times a second but presents as fast as the host runs (48.9 fps here), so an animated layer
     // (the cloud sea) is sampled at 30 Hz and shown at 48.9 Hz: the cadence never divides, and the eye reads that as judder. The
-    // console paces such a title by its present interval; XC3 never asks for one, so [nvn] present_interval_hz supplies the rate and
-    // the frame limiter (above) holds it. NXRT_NVN_PRESENT_INTERVAL_HZ=0 turns pacing off, =60 asks for 60.
+    // console paces such a title by its present interval; XC3 never asks for one, so [nvn] present_interval_hz switches the
+    // pacing on (0 turns it off), and hold_present_rate() gives it the rate of [xc3] fps.
     if (!nxrt::config_has("nvn", "present_interval_hz")) nxrt::config_set("nvn", "present_interval_hz", "30");
+    hold_present_rate();
     // [system] language. Monolith dev_setting refuses the zh-Hans the host reports, so a language left to the host (empty or
     // "auto", which falls to controls.ini and then Windows) becomes American English. A language named in nxrt.ini or by
     // NXRT_SYSTEM_LANGUAGE stays: the launcher hands nxrt.ini's over as the env value, and a game started without the launcher
@@ -3873,12 +5512,21 @@ int main(int argc, char **argv) {
     g_sdk_base = module_base("sdk");
     g_rtld_base = module_base("rtld");
 
+    // XC3 NS2 3.0.0 ultrawide: the widened resolution table and the UI fit.
+    arm_xc3_ns2_ultrawide(main_base);
+    arm_graphics_options(main_base);
+
     // Model-spawn probe (XC3_MODEL_PROBE=1): "did the engine ever create this model?", logged with its arguments. Works
     // without a re-lift: both site addresses are already in build\sites-main.txt (HANDOVER 19.9, step P3).
     arm_xc3_nvn_defaults();
     arm_engine_scale(main_base);
+    arm_native_scene(main_base);
+    arm_limiter_sleep(main_base);
+    arm_frame_boundary(main_base);
+    arm_present_at_once(main_base);
+    arm_field_camera(main_base);   // checks its own instruction words, like arm_native_scene
     if (!xc3_main_sites_enabled()) {
-        NXLOG_W("boot", "XC3 main-relative hooks and probes are NOT armed (XC1 DE main differs; set XC3_ARM_XC3_MAIN_SITES to force)");
+        NXLOG_W("boot", "the hooks for other game builds are not armed (XC3_ARM_XC3_MAIN_SITES forces them)");
     } else {   // closed after the XC3_TRACE_LAUNCHER block below; body left unindented to keep the diff against XC3 readable
     if (std::getenv("XC3_MODEL_PROBE")) arm_model_probe(main_base);
     arm_frame_rate(main_base);
@@ -3906,7 +5554,6 @@ int main(int argc, char **argv) {
     }
     arm_delta_scan(main_base);
     arm_period_probe(main_base);
-    arm_frame_boundary(main_base);
     arm_obj_scan(main_base);
     arm_ns1_probe(main_base);
     arm_ns2_mem_probe(main_base);

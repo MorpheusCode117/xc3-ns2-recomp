@@ -20,7 +20,7 @@
 #include "nxrt/gfx.h"
 #include "nvn_present_pass.h"
 
-namespace nxrt::extras { class OutputPass; }
+namespace nxrt::extras { class OutputPass; struct WarpCamera; }
 #include "nvn_core.h"
 #include "nvn_gpu.h"
 
@@ -31,7 +31,6 @@ class FrameLimiter;
 namespace nxrt::nvn::be::gpu {
 
 bool on_render_thread();
-void flush_caches();              // writes the pipeline cache to disk now (the key file is appended as pipelines are created)
 gfx::Device& device();
 VkDevice vkdev();
 
@@ -268,7 +267,8 @@ uint32_t quality_output_height_live();                  // [upscale] render_qual
 // makes them the size of the top rung (1280x720 times the scene scale), so the upscaler's input never changes (ladder_lock_active()).
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
                                float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
-                               bool lock_ladder = false);
+                               bool lock_ladder = false,
+                               int base_out_h = 1080, int base_scene_w = 1280, int base_scene_h = 720);
 bool ladder_lock_active();
 float tex_scale(Texture* t);                            // the image size over the NVN size (1 for most textures)
 VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's own size (tex_extent times tex_scale)
@@ -357,6 +357,7 @@ bool snapshot_write(int index, const std::string& png_path, std::string* stats);
 void trace_dump_prepared(Texture* t, const std::string& dir);
 int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_write writes the bytes
 void tex_destroy(TexGpu* g);      // render thread
+void tex_release(Texture* t);     // render thread: a finalized texture gives its image reference back (and the borrowers with the last owner)
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Image formats chosen: bool descriptor for tests and logs
 struct TexStats { uint64_t images = 0, uploads = 0, upload_bytes = 0, transcodes = 0, failed = 0; };
@@ -380,6 +381,7 @@ gfx::Renderer* renderer();
 FrameLimiter* limiter();
 PresentPass* present_pass();
 Ref<Texture> take_scene_depth(int* out_depth_mode);
+int scene_depth_mode();   // the frame's depth mode so far: 0 = forward 0..1, 1 = reversed 0..1, 2 = forward -1..1, 3 = reversed -1..1
 extras::OutputPass* output_pass();
 bool keep_aspect();
 
@@ -387,7 +389,8 @@ bool keep_aspect();
 void trace_dump_targets();
 
 // ---- present -----------------------------------------------------------------------------------------------------------
-void present_on_render_thread(Window* w, int index, bool again = false);   // again: present_again (not counted as a game present)
+// again: present_again (not counted as a game present). camera: the camera the game drew the frame with (Frame Warp), from present().
+void present_on_render_thread(Window* w, int index, bool again = false, const extras::WarpCamera* camera = nullptr);
 void note_display_size(int w, int h);   // nvn_replay.cpp, from the present: the game's size of the window texture ([nvn] pipe_skip's main targets)
 void present_again();
 
