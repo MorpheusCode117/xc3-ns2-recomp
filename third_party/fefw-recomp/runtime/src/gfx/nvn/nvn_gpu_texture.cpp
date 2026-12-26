@@ -1811,7 +1811,8 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
 
 bool tex_promote_float(Texture* t, Frame& f, const char* why) {
     TexGpu* g = tex_or_null(t);
-    if (!g || g->promoted || g->float_tried || g->format != VK_FORMAT_R8G8B8A8_UNORM || g->type != VK_IMAGE_TYPE_2D || g->levels != 1 || g->layers != 1 || g->sparse) return false;
+    const bool is_narrow = g && (g->format == VK_FORMAT_R8G8B8A8_UNORM || g->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+    if (!is_narrow || g->promoted || g->float_tried || g->type != VK_IMAGE_TYPE_2D || g->levels != 1 || g->layers != 1 || g->sparse) return false;
     constexpr VkFormat kFloat = VK_FORMAT_R16G16B16A16_SFLOAT;
     Shape s = shape_of(*t);
     if (s.samples > 1) return false;
@@ -1821,7 +1822,7 @@ bool tex_promote_float(Texture* t, Frame& f, const char* why) {
     std::string err;
     if (!device().image_supported(make_desc(s, kFloat, g->usage, flags)) ||
         device().create_image(make_desc(s, kFloat, g->usage, flags), &ni, &err) != VK_SUCCESS) {
-        NXLOG_W(kTag, "texture %u: cannot keep it as float16 (%s): it stays 8-bit", t->id, err.empty() ? "usage not supported" : err.c_str());
+        NXLOG_W(kTag, "texture %u: cannot keep it as float16 (%s): it keeps its format", t->id, err.empty() ? "usage not supported" : err.c_str());
         g->float_tried = true;   // not tried again
         return false;
     }

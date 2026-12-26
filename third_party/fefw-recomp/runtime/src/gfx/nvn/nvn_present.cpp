@@ -243,12 +243,10 @@ void present_on_render_thread(Window* w, int index, bool again, const extras::Wa
             prm.paper_white_nits = hs.paper_white_nits;
             prm.peak_nits = hs.peak_nits;
             const bool vivid = extras::settings().hdr.style == extras::HdrStyle::Vivid;
-            const bool stretch = decoded || (encoded && vivid);   // the 8-bit picture stretched (also from the float window)
-            prm.expand_ratio = (stretch && hs.scene_hdr && hs.output != extras::OutputKind::Sdr8) ? hs.peak_ratio : 1.0f;
+            prm.expand_ratio = (decoded && hs.scene_hdr && hs.output != extras::OutputKind::Sdr8) ? hs.peak_ratio : 1.0f;   // an 8-bit picture is stretched
             prm.src_encoded = encoded;
-            prm.clip_encoded = encoded && vivid;
-            // Accurate: the game's highlights as they are, up to the display's peak
-            prm.highlight_ratio = hs.paper_white_nits > 0.0f ? std::max(hs.peak_nits / hs.paper_white_nits, 1.0f) : 1.0f;
+            prm.highlight_contrast = vivid && hudless_has_graded_scene(again) ? 0.6f * static_cast<float>(extras::settings().hdr.highlight_boost) : 0.0f;
+            prm.src_power_22 = decoded || encoded;
             prm.scene = from == src ? hdr_ui.scene : VK_NULL_HANDLE;
             prm.ui_scale = hdr_ui.ui_scale;
             prm.deband = (decoded || encoded) && extras::settings().hdr.deband;

@@ -41,7 +41,8 @@ Default controls (`controls.ini`, `[bindings.all]`):
 | `[upscale] fsr_dll`, `dlss_dll` | `nxrt.ini` | where the FSR 3 / Streamline DLLs are, if not in `upscalers\` |
 | `[dlss] frame_gen` | `nxrt.ini` | `0` (default), `dlss`, `fsr3` or `framewarp` (NVIDIA Reflex 2 Frame Warp, with `dlss` upscaling) |
 | `[latency] mode` | `nxrt.ini` | `off` (default), `on` or `boost`: NVIDIA Reflex or AMD Anti-Lag 2; `framewarp` turns it on by itself, `[dlss] frame_gen = dlss` keeps it off |
-| `[hdr] mode` | `controls.ini` | HDR output; set from F1 |
+| `[hdr] mode` | `controls.ini` | HDR output: `auto` (default, on when Windows has HDR on), `on` or `off`; set from F1 |
+| `[hdr] paper_white_nits`, `peak_nits` | `controls.ini` | brightness of normal white (`0` = 203) and of the brightest highlights (`0` = what the display reports) |
 | `[display] window_mode`, `width`, `height` | `controls.ini` | window |
 
 Settings that exist in both files are noted in the file itself; where they disagree, the `nxrt.ini` value wins and

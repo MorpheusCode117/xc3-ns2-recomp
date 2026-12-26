@@ -38,6 +38,7 @@
 #include "api_dlss.h"
 #include "nvn_decoded.h"
 #include "nvn_enums.h"
+#include "nvn_glow_limit.h"
 #include "nvn_hudless.h"
 #include "nvn_texture_layout.h"
 #include "tegra_tiling.h"
@@ -4204,6 +4205,32 @@ ShaderList g_depth_write_fs{"depth_write_fs"};
 ShaderList g_depth_func_flip_fs{"depth_func_flip_fs"};
 ShaderList g_earlyz_fs{"earlyz_fs", kEarlyzDefaultFs};
 bool fs_list_matches(ShaderList& list);   // defined with the dynamic state below
+// A UI draw over the finished scene (nvn_hudless.h): the window's alpha, which nobody shows, keeps the share of the scene that is left
+// under the UI, so that HDR output can give the UI its own brightness. The colour is what the game asked for.
+void record_scene_share(GraphicsKey& key) {
+    const auto color_factor = static_cast<VkBlendFactor>(key.blend_dst_rgb[0]);
+    const auto reads_alpha = [](uint8_t factor) {
+        return factor == VK_BLEND_FACTOR_DST_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA || factor == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+    };
+    const bool is_mask = (key.write_mask[0] & 7) == 0 || (key.blend_enable[0] && (reads_alpha(key.blend_src_rgb[0]) || reads_alpha(key.blend_dst_rgb[0])));
+    if (is_mask) {
+        if (first_time_key("ui-alpha-mask")) NXLOG_W(kTag, "a UI draw uses the window's alpha as a mask: the UI's HDR brightness is not exact there");
+        return;
+    }
+    const bool mixes_by_alpha = color_factor == VK_BLEND_FACTOR_SRC_ALPHA || color_factor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA || color_factor == VK_BLEND_FACTOR_ZERO;
+    const bool is_sum = key.blend_op_rgb[0] == VK_BLEND_OP_ADD;
+    key.blend_dst_a[0] = mixes_by_alpha && is_sum ? color_factor : VK_BLEND_FACTOR_ONE;
+    if (!key.blend_enable[0]) {
+        key.blend_enable[0] = 1;
+        key.blend_src_rgb[0] = VK_BLEND_FACTOR_ONE;
+        key.blend_dst_rgb[0] = key.blend_dst_a[0] = VK_BLEND_FACTOR_ZERO;
+        key.blend_op_rgb[0] = VK_BLEND_OP_ADD;
+    }
+    key.blend_src_a[0] = VK_BLEND_FACTOR_ZERO;
+    key.blend_op_a[0] = VK_BLEND_OP_ADD;
+    key.write_mask[0] |= 8;
+}
+
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     std::memset(&key, 0, sizeof key);
     key.stage[0] = S.stage[kVertex];
@@ -4313,6 +4340,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
                                     uses_src1(static_cast<VkBlendFactor>(key.blend_src_a[i])) || uses_src1(static_cast<VkBlendFactor>(key.blend_dst_a[i]))))
             key.dual_src = 1;
     }
+    if (P.ncolor && hudless_records_scene_share(P.color[0].tex) && !logic_op_active()) record_scene_share(key);
     key.sdr_tone_map = extras::hdr_shown_as_sdr() && S.stage[kFragment] && extras::hdr_tonemap_patched(S.stage[kFragment]->hash) ? 1 : 0;
     key.xfb = g_draw_xfb ? 1 : 0;     // begin_draw decided it (the layout leaves the fragment shader out with it)
     key.depth_format = P.depth_fmt;
@@ -5172,6 +5200,36 @@ bool trigger_time_ok() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= min_sec;
 }
 
+// The tone map's 1x1 white level, for the pass that limits glowing materials (nvn_glow_limit.h)
+void keep_white_level(const ProgLayout& pl) {
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
+        Texture* t = resolve_texture(d).tex;
+        const bool is_white_level = t && tex_gpu(t) && tex_vk_format(t) == VK_FORMAT_R16_SFLOAT && t->b.width == 1 && t->b.height == 1;
+        if (!is_white_level) continue;
+        end_pass();
+        glow_keep_white(*F, t);
+        return;
+    }
+}
+
+// The game's tone map: its target becomes float16 too, as the steps of R11G11B10F (6 bits, 5 for blue) would show as bands in HDR.
+void prepare_graded_scene(const ProgLayout& pl) {
+    const bool is_plain_pass = S.ncolor == 1 && (S.color.blend_enable_mask & 1u) == 0 && S.stage[kFragment];
+    Texture* target = is_plain_pass ? S.color_tex[0].get() : nullptr;
+    const VkFormat format = target && tex_gpu_attachment(target) ? tex_vk_format(target) : VK_FORMAT_UNDEFINED;
+    const bool is_narrow = format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    if (!is_narrow && format != VK_FORMAT_R16G16B16A16_SFLOAT) return;
+    const bool is_tone_map = extras::hdr_highlights_kept() && extras::hdr_tonemap_patched(S.stage[kFragment]->hash);
+    if (!is_tone_map) return;
+    hudless_note_graded_scene();
+    if (extras::hdr_shown_as_sdr()) return;
+    keep_white_level(pl);
+    if (!is_narrow) return;
+    end_pass();
+    tex_promote_float(target, *F, "the graded scene");
+}
+
 // Scene upscaler (S14, src/gfx/extras/hdr_nvn.h): before a tone-map draw whose HDR scene input is smaller than its target, FSR 1 enlarges the scene
 // to the target's size and the draw samples that instead. The override lives until the next draw.
 // Temporal upscaling (FSR 3 / DLSS / DLAA, src/gfx/extras/temporal.h): a G-buffer draw (4+ colour targets and a depth target) offers its vertex
@@ -5447,6 +5505,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         if (!ubo_fast) g_dirty |= kDesc;
     }
     if (extras::temporal_wanted()) temporal_gbuffer_note();
+    if (S.ncolor >= 6 && S.depth_tex) glow_note_material_target(S.color_tex[S.ncolor - 1].get());   // XC3's G-buffer ends with the scene, which gets the glow
     if (S.ncolor >= 4 && S.depth_tex && S.depth_tex->b.width >= 320 && S.ds.depth_test && S.ds.depth_write) {
         g_scene_depth = S.depth_tex;
         const bool neg1 = (S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
@@ -5458,6 +5517,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (g_dirty & (kDesc | kPipe)) {
         ++g_rs.draws_desc;
         g_prog_writes = pl->has_storage_writes;
+        prepare_graded_scene(*pl);
         attach_targets(false);
         // Keep the depth-stencil attachment read-write when this draw writes stencil, even though it samples the depth:
         // XC3 samples the depth plane and writes the stencil plane in one pass and the console's GPU keeps them apart
@@ -5536,9 +5596,15 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         rs_mark(kRsPrepUpscale);
     }
     rs_mark(kRsPrep);
+    if (S.ncolor && glow_is_ready(S.color_tex[0].get()) && extras::hdr_highlights_kept() && !extras::hdr_shown_as_sdr()) {
+        end_pass();
+        glow_limit(*F, S.color_tex[0].get());
+        g_dirty = kAllDirty;
+    }
     if (S.ncolor && hudless_candidate(S.color_tex[0].get(), (S.color.blend_enable_mask & 1u) != 0)) {   // the scene before the UI (nvn_hudless.h)
         end_pass();
         hudless_capture(*F, S.color_tex[0].get());
+        g_dirty |= kPipe;   // from here on the window's alpha keeps the scene's share (record_scene_share)
     }
     if (g_fb_seen || (g_dirty & (kDesc | kPipe))) feedback_prepare(*pl);
     if (!g_fb_valid.empty()) {

@@ -1382,8 +1382,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     int hstyle = static_cast<int>(hdr.style);
     if (card_choice("hdr_style", "HDR 风格", "HDR style",
-                    "「准确」保留游戏原本的画面，只加上游戏里真实存在的高光亮度。「鲜艳」把画面拉伸得更亮、更有冲击力。\n\n想看到美术设计的原貌就选「准确」；想要更亮的画面就选「鲜艳」，再用「HDR 高光增强」调整。",
-                    "Accurate keeps the game's own picture and adds only the brightness its highlights really have. Vivid stretches the picture for a brighter, punchier look.\n\n"
+                    "「准确」保留游戏原本的画面，只加上游戏里真实存在的高光亮度。「鲜艳」在此基础上让天空、光芒和特效更亮。\n\n想看到美术设计的原貌就选「准确」；想要更亮的画面就选「鲜艳」，再用「HDR 高光增强」调整。",
+                    "Accurate keeps the game's own picture and adds only the brightness its highlights really have. Vivid makes skies, glows and effects brighter on top of that.\n\n"
                     "Choose Accurate to see the game as its artists made it. Choose Vivid for a brighter look, then adjust it with HDR highlight boost.",
                     &hstyle, kHdrStyleZh, kHdrStyleEn, 2, false, true)) {
         hdr.style = static_cast<extras::HdrStyle>(hstyle);
@@ -1411,8 +1411,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     int paper = static_cast<int>(std::lround(hdr.paper_white_nits));
     const SliderHint h_paper = hint_paper_white(paper);
     if (card_slider_i("hdr_paper", "HDR 纸白亮度", "HDR paper white",
-                      "普通白色的亮度（尼特），自动会跟随 Windows SDR 内容亮度设置。「HDR 界面亮度」为自动时，界面也使用此亮度。\n\n调整此项，直到云和雪等白色的东西明亮干净，看起来又不累眼。",
-                      "Standard white luminance in nits. The UI uses it too while HDR UI brightness is on Auto.\n\n"
+                      "普通白色的亮度（尼特），自动为 203 尼特（HDR 标准）。\n\n调整此项，直到云和雪等白色的东西明亮干净，看起来又不累眼。",
+                      "Brightness of normal white in nits. Auto is 203, the HDR standard.\n\n"
                       "Adjust this until white things like clouds and snow look bright and clean, but comfortable to look at.",
                       &paper, 0, 500, 10, "%d nits", false, false, tr("自动", "Auto"), 80, hint_tag(h_paper))) {
         hdr.paper_white_nits = paper;
@@ -1420,8 +1420,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     const SliderHint h_boost = hint_boost(hdr.highlight_boost);
     if (hdr.style == extras::HdrStyle::Vivid && card_slider_f("hdr_boost", "HDR 高光增强", "HDR highlight boost",
-                      "控制高光向峰值亮度扩展的幅度，0.00 接近 SDR，1.00 标准 HDR。\n\n调高直到太阳和反光闪耀；如果明亮的天空变成一片白，就调低。",
-                      "Expands highlights toward peak brightness.\n\n"
+                      "「鲜艳」让明亮部分增亮的幅度，0.00 与「准确」相同。\n\n调高直到太阳和反光闪耀；如果明亮的天空变成一片白，就调低。",
+                      "How much brighter Vivid makes the bright parts of the picture. 0.00 looks like Accurate.\n\n"
                       "Raise it until the sun and reflections sparkle. Lower it if bright skies turn into plain white.",
                       &hdr.highlight_boost, 0.0, 2.0, 0.10, "%.2f", false, true, hint_tag(h_boost))) {
         mark(p);
@@ -1429,8 +1429,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     int ui_white = static_cast<int>(std::lround(hdr.ui_white_nits));
     const SliderHint h_ui = hint_ui_white(ui_white, hdr.paper_white_nits);
     if (card_slider_i("hdr_ui", "HDR 界面亮度", "HDR UI brightness",
-                      "游戏菜单、HUD 与字幕的亮度（尼特），与画面其余部分分开调整。「自动」与纸白相同。\n\n调整此项，直到菜单和字幕清晰易读又不刺眼。",
-                      "Brightness of the game's menus, HUD and subtitles in nits, separate from the rest of the picture. Auto matches paper white.\n\n"
+                      "游戏菜单、HUD 与字幕的亮度（尼特），与画面其余部分分开调整。「自动」使用 Windows 的 SDR 内容亮度。\n\n调整此项，直到菜单和字幕清晰易读又不刺眼。",
+                      "Brightness of the game's menus, HUD and subtitles in nits, separate from the rest of the picture. Auto uses the SDR brightness set in Windows.\n\n"
                       "Adjust this until menus and subtitles are easy to read without glaring.",
                       &ui_white, 0, 500, 10, "%d nits", false, false, tr("自动", "Auto"), 80, hint_tag(h_ui))) {
         hdr.ui_white_nits = ui_white;

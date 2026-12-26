@@ -14,17 +14,15 @@ enum : uint32_t {
     kOpExtInstImport = 11, kOpExtInst = 12, kOpEntryPoint = 15, kOpTypeInt = 21, kOpTypeFloat = 22, kOpTypeVector = 23, kOpTypeImage = 25,
     kOpTypeSampledImage = 27, kOpTypePointer = 32, kOpConstant = 43, kOpFunction = 54, kOpFunctionEnd = 56, kOpVariable = 59, kOpLoad = 61,
     kOpStore = 62, kOpAccessChain = 65, kOpDecorate = 71, kOpCompositeConstruct = 80, kOpImageSampleImplicitLod = 87, kOpFAdd = 129, kOpFSub = 131,
-    kOpFMul = 133, kOpFDiv = 136, kOpCompositeExtract = 81, kOpLabel = 248, kOpReturn = 253,
+    kOpFMul = 133, kOpFDiv = 136, kOpVectorTimesScalar = 142, kOpCompositeExtract = 81, kOpLabel = 248, kOpReturn = 253,
     kGlslFract = 10, kGlslPow = 26, kGlslExp2 = 29, kGlslLog2 = 30, kGlslFMin = 37, kGlslFMax = 40, kGlslFClamp = 43, kGlslFma = 50,
-    kExecFragment = 4, kDim3D = 2, kDecBuiltIn = 11, kDecLocation = 30, kBuiltInFragCoord = 15, kScInput = 1, kScOutput = 3, kScPrivate = 6,
+    kExecFragment = 4, kDim3D = 2, kDecBuiltIn = 11, kDecLocation = 30, kBuiltInFragCoord = 15, kScInput = 1, kScOutput = 3,
 };
 
 struct Inst {
     size_t pos;
     uint32_t op, len;
 };
-
-constexpr float kKnee = 0.25f;   // the scene value (1 = the game's white) where the HDR curve leaves the game's: about mid grey, where its shoulder starts
 
 uint32_t float_bits(float f) {
     uint32_t u;
@@ -111,17 +109,18 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
     };
     // one or two 3D samples (the grading volumes; two are blended by depth) at one coordinate: three Fma(Fma(sel, d, shaped), scale, bias)
     int n3d = 0;
-    uint32_t coord = 0, lut = 0, smp_type = 0;
-    for (const Inst& n : insts) {
+    uint32_t coord = 0;
+    std::vector<size_t> volume_samples;
+    for (size_t k = 0; k < insts.size(); ++k) {
+        const Inst& n = insts[k];
         if (n.op != kOpImageSampleImplicitLod || n.len < 5) continue;
         const Inst* si = get(in[n.pos + 3]);
         const Inst* sty = si && si->op == kOpLoad ? get(in[si->pos + 1]) : nullptr;
         const Inst* img = sty && sty->op == kOpTypeSampledImage ? get(in[sty->pos + 2]) : nullptr;
         if (!img || img->op != kOpTypeImage || in[img->pos + 3] != kDim3D) continue;
+        volume_samples.push_back(k);
         if (n3d++ == 0) {
             coord = in[n.pos + 4];
-            smp_type = in[n.pos + 1];
-            lut = in[n.pos + 3];
         } else if (!same_coord(in[n.pos + 4], coord)) {
             return false;
         }
@@ -131,6 +130,7 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
     if (!cc || cc->op != kOpCompositeConstruct || cc->len != 6) return false;
     // each component back to the shaper: Exp2(Log2(FClamp(x * exposure, 0, 1)) * exponent), x the scene channel
     std::vector<size_t> clamps;
+    struct Channel { uint32_t exposed, offset_a, offset_b; } channels[3] = {};   // the scene channel times the exposure; the inner Fma's product
     uint32_t lut_scale = 0, lut_bias = 0, shaper_exp = 0;
     for (int c = 0; c < 3; ++c) {
         const Inst* f = glsl_op(in[cc->pos + 3 + c], kGlslFma, 8);
@@ -150,6 +150,7 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
         const size_t k = static_cast<size_t>(cl - insts.data());
         if (k < fn_begin || k > fn_end) return false;
         clamps.push_back(k);
+        channels[c] = {in[cl->pos + 5], inner ? in[inner->pos + 5] : 0, inner ? in[inner->pos + 6] : 0};
         if (c == 0) { lut_scale = in[f->pos + 6]; lut_bias = in[f->pos + 7]; shaper_exp = e; }
     }
     if (clamps[0] == clamps[1] || clamps[1] == clamps[2] || clamps[0] == clamps[2]) return false;
@@ -162,6 +163,19 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
         if (insts[k].op == kOpLabel && k > fn_begin && k < fn_end) ++labels;
     }
     if (labels != 1 || !t_v3) return false;
+    for (size_t clamp : clamps)
+        if (clamp > volume_samples.front()) return false;
+    // the fade variants clamp again after the volumes: FClamp(Fma(added light, exposure, graded), 0, 1)
+    struct Fade { uint32_t graded, exposure, white; };   // white: the light a fade to white adds; the rest of the added light is the scene's own
+    std::unordered_map<size_t, Fade> fade_clamps;
+    for (size_t k = volume_samples.front(); k < fn_end; ++k) {
+        const uint32_t* w = &in[insts[k].pos];
+        const bool is_unit_clamp = insts[k].op == kOpExtInst && insts[k].len == 8 && w[3] == glsl && w[4] == kGlslFClamp && w[6] == c0 && w[7] == c1;
+        const Inst* sum = is_unit_clamp ? glsl_op(w[5], kGlslFma, 8) : nullptr;
+        const Inst* added = sum ? glsl_op(in[sum->pos + 5], kGlslFma, 8) : nullptr;
+        const bool adds_to_graded = added && glsl_op(in[sum->pos + 7], kGlslExp2, 6);
+        if (adds_to_graded) fade_clamps[k] = {in[sum->pos + 7], in[sum->pos + 6], in[added->pos + 7]};
+    }
 
     // the output: an Output vec4 at Location 0, written per component through Output float pointers
     std::unordered_map<uint32_t, uint32_t> location, int_value;
@@ -207,11 +221,8 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
 
     // new ids
     uint32_t bound = in[3];
-    const uint32_t p_priv = bound++;
-    const uint32_t var[3] = {bound++, bound++, bound++};
-    const uint32_t cKnee = bound++, cKnee2 = bound++, cInvStep = bound++, cGamma = bound++, cInvGamma = bound++, cEps = bound++, cSharp = bound++;
-    const struct { uint32_t id; float v; } consts[] = {{cKnee, kKnee}, {cKnee2, kKnee * 1.25f}, {cInvStep, 1.0f / (kKnee * 0.25f)}, {cGamma, 2.2f},
-                                                       {cInvGamma, 1.0f / 2.2f}, {cEps, 1e-4f}, {cSharp, 1000.0f}};
+    const uint32_t over = bound++, graded_coord = bound++, cBrightest = bound++;
+    uint32_t gain = 0;
     const bool new_frag_coord = patch.deband && !frag_coord;
     const uint32_t p_in_v4 = new_frag_coord ? bound++ : 0;
     if (new_frag_coord) frag_coord = bound++;
@@ -238,8 +249,7 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
         out.insert(out.end(), args.begin(), args.end());
     };
     // one 8-bit step of triangular noise on each written channel, scaled down to none at 0 and at 1 and above (black, white and highlights
-    // stay). The step is one of the 8-bit sRGB picture the window shows: XC3 writes linear colour into a float target (B10G11R11 on the
-    // Switch 2), so the noise is added gamma-encoded (2.2) and decoded again, else it would be a dozen steps in the darks.
+    // stay). The step is one of the 8-bit picture the window shows.
     auto emit_deband = [&] {
         const uint32_t pos = bound++, x = bound++, y = bound++, xs = bound++, dot = bound++, dot2 = bound++;
         emit({t_v4, pos, frag_coord}, kOpLoad);
@@ -275,9 +285,7 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
             emit({ptr, res}, kOpStore);
         }
     };
-    const bool interface_all = in[1] >= 0x00010400u;   // SPIR-V 1.4+: every global the entry point uses is in its interface
     std::vector<uint32_t> interface_add;
-    if (patch.highlights && interface_all) interface_add.insert(interface_add.end(), {var[0], var[1], var[2]});
     if (patch.deband) {   // an Input is listed in every version: a FragCoord the module declares but never read may be missing there
         const Inst& entry = insts[entry_inst];
         size_t operand = entry.pos + 3;   // past the execution model and the function: the name, then the interface
@@ -296,12 +304,8 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
             continue;
         }
         if (k == first_decorate && new_frag_coord) emit({frag_coord, kDecBuiltIn, kBuiltInFragCoord}, kOpDecorate);
-        if (k == first_fn) {   // globals: the Private float pointer, the constants, the three channel variables, the noise's constants and input
-            if (patch.highlights) {
-                emit({p_priv, kScPrivate, t_float}, kOpTypePointer);
-                for (const auto& c : consts) emit({t_float, c.id, float_bits(c.v)}, kOpConstant);
-                for (uint32_t v : var) emit({p_priv, v, kScPrivate, c0}, kOpVariable);
-            }
+        if (k == first_fn) {   // globals: the brightest light kept (a white level of 0 gives infinity), the noise's constants and input
+            if (patch.highlights) emit({t_float, cBrightest, float_bits(1024.0f)}, kOpConstant);
             if (patch.deband) {
                 for (const auto& c : noise_consts) emit({t_float, c.id, float_bits(c.v)}, kOpConstant);
                 if (new_frag_coord) {
@@ -310,68 +314,67 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
                 }
             }
         }
-        if (n.op == kOpReturn && k > fn_begin && k < fn_end && !patch.highlights) {
-            emit_deband();
+        if (n.op == kOpReturn && k > fn_begin && k < fn_end && patch.deband) emit_deband();
+        if (!patch.highlights) {
             copy();
             continue;
         }
-        if (n.op == kOpReturn && k > fn_begin && k < fn_end) {
-            // sdr(v): the game's own response to a grey of scene value v (its shaper and LUT), display-linear
-            auto sdr = [&](uint32_t v) {
-                const uint32_t cl = bound++, lg = bound++, ml = bound++, ex = bound++, co = bound++, vec = bound++, smp = bound++, y = bound++, d = bound++;
-                ext(cl, kGlslFClamp, {v, c0, c1});
-                ext(lg, kGlslLog2, {cl});
-                emit({t_float, ml, lg, shaper_exp}, kOpFMul);
-                ext(ex, kGlslExp2, {ml});
-                ext(co, kGlslFma, {ex, lut_scale, lut_bias});
-                emit({t_v3, vec, co, co, co}, kOpCompositeConstruct);
-                emit({smp_type, smp, lut, vec}, kOpImageSampleImplicitLod);
-                emit({t_float, y, smp, 1}, kOpCompositeExtract);
-                ext(d, kGlslPow, {y, cGamma});
-                return d;
+        if (k == volume_samples.front()) {
+            // over = the largest scene channel, at least 1 (the game's white). The volumes are read at the colour divided by it, so they grade
+            // the hue the scene has instead of three clipped channels.
+            const uint32_t red_green = bound++, largest = bound++, inverse = bound++;
+            ext(red_green, kGlslFMax, {channels[0].exposed, channels[1].exposed});
+            ext(largest, kGlslFMax, {red_green, channels[2].exposed});
+            ext(over, kGlslFClamp, {largest, c1, cBrightest});
+            emit({t_float, inverse, c1, over}, kOpFDiv);
+            const auto shape = [&](uint32_t value) {
+                const uint32_t log = bound++, scaled = bound++, shaped = bound++;
+                ext(log, kGlslLog2, {value});
+                emit({t_float, scaled, log, shaper_exp}, kOpFMul);
+                ext(shaped, kGlslExp2, {scaled});
+                return shaped;
             };
-            // m the largest scene channel (times the exposure; 1 = the game's white). Above the knee the game's curve flattens; the HDR curve goes
-            // on at the game's slope at the knee instead: hdr = sdr(k) + s (m - k). The graded colour is scaled by hdr / sdr(m) (one factor,
-            // display-encoded: to the power 1/2.2); below the knee the factor is 1.
-            const uint32_t x0 = bound++, x1 = bound++, x2 = bound++, m01 = bound++, m = bound++;
-            emit({t_float, x0, var[0]}, kOpLoad);
-            emit({t_float, x1, var[1]}, kOpLoad);
-            emit({t_float, x2, var[2]}, kOpLoad);
-            ext(m01, kGlslFMax, {x0, x1});
-            ext(m, kGlslFMax, {m01, x2});
-            const uint32_t sm = sdr(m), sk = sdr(cKnee), sk2 = sdr(cKnee2);
-            const uint32_t ds = bound++, sl = bound++, dm = bound++, lin = bound++, smx = bound++, ratio = bound++, rm1 = bound++, tw = bound++, t = bound++,
-                           f0 = bound++, f = bound++, lg = bound++, lgs = bound++, sc = bound++;
-            emit({t_float, ds, sk2, sk}, kOpFSub);
-            emit({t_float, sl, ds, cInvStep}, kOpFMul);
-            emit({t_float, dm, m, cKnee}, kOpFSub);
-            ext(lin, kGlslFma, {sl, dm, sk});
-            ext(smx, kGlslFMax, {sm, cEps});
-            emit({t_float, ratio, lin, smx}, kOpFDiv);
-            emit({t_float, rm1, ratio, c1}, kOpFSub);
-            emit({t_float, tw, dm, cSharp}, kOpFMul);
-            ext(t, kGlslFClamp, {tw, c0, c1});
-            ext(f0, kGlslFma, {rm1, t, c1});
-            ext(f, kGlslFMax, {f0, c1});
-            ext(lg, kGlslLog2, {f});
-            emit({t_float, lgs, lg, cInvGamma}, kOpFMul);
-            ext(sc, kGlslExp2, {lgs});
-            uint32_t ptr[3], col[3], res[3];
-            for (int c = 0; c < 3; ++c) { ptr[c] = bound++; col[c] = bound++; res[c] = bound++; }
+            uint32_t parts[3];
             for (int c = 0; c < 3; ++c) {
-                emit({p_out_f, ptr[c], out_var, idx[c]}, kOpAccessChain);
-                emit({t_float, col[c], ptr[c]}, kOpLoad);
-                emit({t_float, res[c], col[c], sc}, kOpFMul);
-                emit({ptr[c], res[c]}, kOpStore);
+                const uint32_t scaled = bound++, clamped = bound++;
+                emit({t_float, scaled, channels[c].exposed, inverse}, kOpFMul);
+                ext(clamped, kGlslFClamp, {scaled, c0, c1});
+                uint32_t shaped = shape(clamped);
+                if (channels[c].offset_a) {
+                    const uint32_t moved = bound++;
+                    ext(moved, kGlslFma, {channels[c].offset_a, channels[c].offset_b, shaped});
+                    shaped = moved;
+                }
+                parts[c] = bound++;
+                ext(parts[c], kGlslFma, {shaped, lut_scale, lut_bias});
             }
-            if (patch.deband) emit_deband();
+            emit({t_v3, graded_coord, parts[0], parts[1], parts[2]}, kOpCompositeConstruct);
+            gain = shape(over);
+        }
+        const bool is_volume_sample = std::find(volume_samples.begin(), volume_samples.end(), k) != volume_samples.end();
+        if (is_volume_sample) {   // the graded colour gets the light above white back, display-encoded like the colour
+            const uint32_t type = in[n.pos + 1], result = in[n.pos + 2], sampled = bound++;
             copy();
+            const size_t at = out.size() - n.len;
+            out[at + 2] = sampled;
+            out[at + 4] = graded_coord;
+            emit({type, result, sampled, gain}, kOpVectorTimesScalar);
+            continue;
+        }
+        const auto fade = fade_clamps.find(k);
+        if (fade != fade_clamps.end()) {   // the limit is the light the pixel has, a flash included, and white again as a fade to white covers it
+            const uint32_t sum = in[n.pos + 5], added = bound++, white = bound++, flash = bound++, cover = bound++, left = bound++, light = bound++, limit = bound++;
+            emit({t_float, added, sum, fade->second.graded}, kOpFSub);
+            emit({t_float, white, fade->second.white, fade->second.exposure}, kOpFMul);
+            emit({t_float, flash, added, white}, kOpFSub);
+            ext(cover, kGlslFClamp, {white, c0, c1});
+            emit({t_float, left, c1, cover}, kOpFSub);
+            ext(light, kGlslFma, {over, left, flash});
+            ext(limit, kGlslFClamp, {light, c1, cBrightest});
+            ext(in[n.pos + 2], kGlslFClamp, {sum, c0, limit});
             continue;
         }
         copy();
-        if (!patch.highlights) continue;
-        for (size_t c = 0; c < 3; ++c)   // after each clamp: keep its input, the scene channel times the exposure
-            if (k == clamps[c]) emit({var[c], in[n.pos + 5]}, kOpStore);
     }
     out[3] = bound;
     return true;
