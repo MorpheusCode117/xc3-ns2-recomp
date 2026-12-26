@@ -272,6 +272,7 @@ void present_on_render_thread(Window* w, int index, bool again, const extras::Wa
         at.source = VkExtent2D{e.width, e.height};
         for (int i = 0; i < 4; ++i) at.crop[i] = crop[i];
         at.keep_aspect = keep_aspect();
+        fg_hudless_present(t, f, fi.extent, fi.format, again, draw_picture);
         fw_fill_end(t, f, fi, src, at, draw_picture);
     } else {
         draw_picture(src, fi.view);

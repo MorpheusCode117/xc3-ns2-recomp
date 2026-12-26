@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Low-latency modes (include/nxrt/lowlat.h): NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag).
 #include "nxrt/lowlat.h"
+#include "extras/framegen.h"
 #include "extras/framewarp.h"
-#include "extras/temporal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +32,18 @@ std::atomic<double> g_cap_fps{0};
 uint64_t now_us() { return FrameLimiter::now_ns() / 1000ull; }
 double ms_since(uint64_t t_ns) { return static_cast<double>(FrameLimiter::now_ns() - t_ns) * 1e-6; }
 }  // namespace
+
+// @invariant the presenter thread presents under its own queue's lock, and no call on the swapchain may run beside a present
+class SwapchainLock {
+public:
+    explicit SwapchainLock(gfx::Device& dev) : queue_(dev.queue_mutex()) {
+        const bool second_queue = &dev.present_queue_mutex() != &dev.queue_mutex();
+        if (second_queue) present_queue_ = std::unique_lock<std::mutex>(dev.present_queue_mutex());
+    }
+
+private:
+    std::unique_lock<std::mutex> queue_, present_queue_;
+};
 
 struct LowLatency::Impl {
     gfx::Device* dev = nullptr;
@@ -92,7 +104,7 @@ struct LowLatency::Impl {
 
     void marker(VkLatencyMarkerNV m, uint64_t id) {
         if (!reflex || !dev || dev->device_lost()) return;
-        std::lock_guard<std::mutex> ql(dev->queue_mutex());      // lock order: queue, then mu
+        const SwapchainLock ql(*dev);      // lock order: queue, then mu
         std::lock_guard<std::mutex> lk(mu);
         if (!reflex || !swapchain || !mode_set || dev->device_lost()) return;
         VkSetLatencyMarkerInfoNV mi = {VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV};
@@ -123,7 +135,7 @@ struct LowLatency::Impl {
         gi.pTimings = nullptr;
         std::vector<VkLatencyTimingsFrameReportNV> v;
         {
-            std::lock_guard<std::mutex> ql(dev->queue_mutex());  // lock order: queue, then mu
+            const SwapchainLock ql(*dev);  // lock order: queue, then mu
             std::lock_guard<std::mutex> lk(mu);
             if (!reflex || !swapchain || !mode_set || dev->device_lost()) return;
             vkGetLatencyTimingsNV(dev->device(), swapchain, &gi);
@@ -188,14 +200,13 @@ LowLatency::LowLatency(gfx::Device& dev) : impl_(new Impl) {
     s.dev = &dev;
     s.cap_fps = g_cap_fps.load();
     s.cfg = settings().latency;
-    if (extras::streamline_framegen_available()) {
-        if (s.cfg.mode != LatencyMode::Off)
-            NXLOG_I(kTag, "DLSS-G owns Reflex: disabling the runtime latency backend");
-        s.cfg.mode = LatencyMode::Off;
-    }
     if (extras::framewarp_requested() && s.cfg.mode == LatencyMode::Off) {   // NVIDIA pairs Frame Warp with Reflex (The Finals)
         NXLOG_I(kTag, "Frame Warp: Reflex on");
         s.cfg.mode = LatencyMode::On;
+    }
+    if (extras::framegen_dlss() && s.cfg.mode != LatencyMode::Off) {   // Reflex holds the game at 55 fps under vsync on a 120 Hz display
+        NXLOG_I(kTag, "DLSS Frame Generation: low latency off, the frame limiter paces the game");
+        s.cfg.mode = LatencyMode::Off;
     }
     const gfx::DeviceFeatures& f = dev.features();
     if (s.cfg.mode != LatencyMode::Off) {
@@ -258,7 +269,7 @@ void LowLatency::prepare_swapchain(VkSwapchainCreateInfoKHR* ci) {
 
 void LowLatency::swapchain_created(VkSwapchainKHR sc) {
     Impl& s = *impl_;
-    std::lock_guard<std::mutex> ql(s.dev->queue_mutex());      // the layer wants calls on one swapchain from different threads kept apart (lock order: queue, then mu)
+    const SwapchainLock ql(*s.dev);      // the layer wants calls on one swapchain from different threads kept apart (lock order: queue, then mu)
     std::lock_guard<std::mutex> lk(s.mu);
     s.swapchain = sc;
     s.mode_set = false;
@@ -276,7 +287,7 @@ void LowLatency::swapchain_destroyed(VkSwapchainKHR sc) {
 
 void LowLatency::set_cap_fps(double fps) {
     Impl& s = *impl_;
-    std::lock_guard<std::mutex> ql(s.dev->queue_mutex());
+    const SwapchainLock ql(*s.dev);
     std::lock_guard<std::mutex> lk(s.mu);
     s.cap_fps = fps > 0 ? fps : 0;
     if (enabled_) s.set_mode_locked();
@@ -305,7 +316,7 @@ void LowLatency::sim_begin() {
     s.sim_id.store(id);
     const uint64_t t0 = FrameLimiter::now_ns();
     if (s.ab_period_s > 0 && t0 >= s.ab_next_ns) {       // A/B test mode: flip the mode, forget the averages
-        std::lock_guard<std::mutex> ql(s.dev->queue_mutex());
+        const SwapchainLock ql(*s.dev);
         std::lock_guard<std::mutex> lk(s.mu);
         s.live_on = !s.live_on;
         s.ab_next_ns = t0 + static_cast<uint64_t>(s.ab_period_s * 1e9);
@@ -327,7 +338,7 @@ void LowLatency::sim_begin() {
         si.value = ++s.sleep_value;
         VkResult sr = VK_INCOMPLETE;
         {
-            std::lock_guard<std::mutex> ql(s.dev->queue_mutex());     // lock order: queue, then mu (keeps swapchain live across call)
+            const SwapchainLock ql(*s.dev);     // lock order: queue, then mu (keeps swapchain live across call)
             std::lock_guard<std::mutex> lk(s.mu);
             if (s.reflex && s.swapchain && s.mode_set && s.live_on && !s.dev->device_lost()) {
                 sr = vkLatencySleepNV(s.dev->device(), s.swapchain, &si);

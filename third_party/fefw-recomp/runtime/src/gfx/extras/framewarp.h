@@ -8,16 +8,10 @@
 #include <cstdint>
 #include <mutex>
 
+#include "extras/ngx_core.h"
 #include "nxrt/framewarp.h"
 
 namespace nxrt::extras {
-
-struct WarpImage {
-    VkImage image = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    uint32_t width = 0, height = 0;
-};
 
 // The cameras of one warp: row-major 4x4, row-vector convention (clip = position * world_to_view * view_to_clip), as NGX wants.
 struct WarpCameras {
@@ -27,7 +21,7 @@ struct WarpCameras {
 
 struct WarpInputs {
     // The picture before the UI, with the same margin beyond the screen's edges in each; output: storage image. Every image in GENERAL.
-    WarpImage hudless, depth, output;
+    NgxImage hudless, depth, output;
     bool depth_inverted = false;
     WarpCameras cameras;
 };
@@ -35,7 +29,6 @@ struct WarpInputs {
 // Records one warp into cb (outside any render pass). False: nothing recorded (no runtime, no DLSS device, or NGX refused; logged once).
 // Runs under ngx_mutex(), which DLSS's evaluation takes too: the presenter thread and the render thread never call NGX at once.
 bool framewarp_evaluate(VkDevice device, VkCommandBuffer cb, const WarpInputs& in);
-std::mutex& ngx_mutex();
 bool framewarp_available();   // requested, and NVIDIA's runtime has not been found missing or refused
 bool framewarp_ready();       // available and NVIDIA's runtime is loaded (render thread; false until DLSS has started)
 void framewarp_shutdown();    // releases the NGX feature (render thread, GPU idle)

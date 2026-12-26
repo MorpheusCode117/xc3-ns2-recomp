@@ -17,28 +17,17 @@
 #include "nxrt/frame_limiter.h"
 #include "nxrt/log.h"
 
-#include "../../../third_party/nvidia_streamline/ngx/nvsdk_ngx_vk.h"
-
 namespace nxrt::extras {
 namespace {
 
 constexpr const char* kTag = "framewarp";
 constexpr NVSDK_NGX_Feature kLatewarp = NVSDK_NGX_Feature_Reserved15;
 
-using PfnCreate = NVSDK_NGX_Result(NVSDK_CONV*)(VkDevice, VkCommandBuffer, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
-using PfnEvaluate = NVSDK_NGX_Result(NVSDK_CONV*)(VkCommandBuffer, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback);
-using PfnAllocate = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Parameter**);
-using PfnRelease = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
-
 struct State {
     std::mutex mu;
     bool tried = false, usable = false;
     std::atomic<bool> off{false};   // NVIDIA's runtime missing or refused: Frame Warp stays off for the session
-    PfnCreate create = nullptr;
-    PfnEvaluate evaluate = nullptr;
-    PfnAllocate allocate = nullptr;
-    PfnRelease release = nullptr;
-    NVSDK_NGX_Parameter* params = nullptr;
+    NgxCore core;
     NVSDK_NGX_Handle* feature = nullptr;
     uint32_t width = 0, height = 0;
     unsigned int frame_id = 0;
@@ -52,69 +41,15 @@ State& st() {
     return s;
 }
 
-std::string folder_of_module(const wchar_t* module) {
-    HMODULE h = GetModuleHandleW(module);
-    if (!h) return {};
-    char path[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameA(h, path, MAX_PATH);
-    std::string p(path, n);
-    const size_t slash = p.find_last_of("\\/");
-    return slash == std::string::npos ? std::string() : p.substr(0, slash + 1);
-}
-
-// The NGX core Streamline loaded for DLSS; its NGX is already initialised on this device with the Streamline folder as feature path.
 // False with s.off still clear: the NGX core is not loaded yet (DLSS starts with the first upscaled frame), asked again later.
 bool load(State& s) {
     if (s.tried) return s.usable;
-    const std::string sl_dir = folder_of_module(L"sl.interposer.dll");
-    if (sl_dir.empty()) {
-        NXLOG_W(kTag, "Frame Warp off: DLSS (Streamline) is not running; choose [dlss] upscaler = dlss");
-        s.tried = true;
-        s.off = true;
-        return false;
-    }
-    if (GetFileAttributesA((sl_dir + "nvngx_latewarp.dll").c_str()) == INVALID_FILE_ATTRIBUTES) {
-        NXLOG_W(kTag, "Frame Warp off: put NVIDIA's nvngx_latewarp.dll in %s", sl_dir.c_str());
-        s.tried = true;
-        s.off = true;
-        return false;
-    }
-    HMODULE core = GetModuleHandleW(L"_nvngx.dll");
-    if (!core) core = GetModuleHandleW(L"nvngx.dll");
-    if (!core) return false;
+    const NgxLoad loaded = ngx_load("nvngx_latewarp.dll", "Frame Warp", &s.core);
+    if (loaded == NgxLoad::NotYet) return false;
     s.tried = true;
-    s.off = true;
-    s.create = reinterpret_cast<PfnCreate>(GetProcAddress(core, "NVSDK_NGX_VULKAN_CreateFeature1"));
-    s.evaluate = reinterpret_cast<PfnEvaluate>(GetProcAddress(core, "NVSDK_NGX_VULKAN_EvaluateFeature"));
-    s.allocate = reinterpret_cast<PfnAllocate>(GetProcAddress(core, "NVSDK_NGX_VULKAN_AllocateParameters"));
-    s.release = reinterpret_cast<PfnRelease>(GetProcAddress(core, "NVSDK_NGX_VULKAN_ReleaseFeature"));
-    if (!s.create || !s.evaluate || !s.allocate || !s.release) {
-        NXLOG_W(kTag, "Frame Warp off: the NGX core lacks the Vulkan feature calls");
-        return false;
-    }
-    const NVSDK_NGX_Result r = s.allocate(&s.params);
-    if (NVSDK_NGX_FAILED(r) || !s.params) {
-        NXLOG_W(kTag, "Frame Warp off: NGX parameters not allocated (0x%08x)", static_cast<unsigned>(r));
-        return false;
-    }
-    s.usable = true;
-    s.off = false;
-    NXLOG_I(kTag, "Frame Warp: NVIDIA's runtime found in %s, NGX core ready", sl_dir.c_str());
-    return true;
-}
-
-NVSDK_NGX_Resource_VK* resource(NVSDK_NGX_Resource_VK& r, const WarpImage& i, bool read_write) {
-    if (!i.image) return nullptr;
-    r = NVSDK_NGX_Resource_VK{};
-    r.Type = NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW;
-    r.ReadWrite = read_write;
-    r.Resource.ImageViewInfo.ImageView = i.view;
-    r.Resource.ImageViewInfo.Image = i.image;
-    r.Resource.ImageViewInfo.SubresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    r.Resource.ImageViewInfo.Format = i.format;
-    r.Resource.ImageViewInfo.Width = i.width;
-    r.Resource.ImageViewInfo.Height = i.height;
-    return &r;
+    s.usable = loaded == NgxLoad::Ready;
+    s.off = !s.usable;
+    return s.usable;
 }
 
 void whole_image(NVSDK_NGX_Parameter* p, const char* image) {
@@ -127,24 +62,19 @@ void whole_image(NVSDK_NGX_Parameter* p, const char* image) {
 
 }  // namespace
 
-std::mutex& ngx_mutex() {
-    static std::mutex mu;
-    return mu;
-}
-
 bool framewarp_evaluate(VkDevice device, VkCommandBuffer cb, const WarpInputs& in) {
     State& s = st();
     std::lock_guard<std::mutex> ngx(ngx_mutex());
     std::lock_guard<std::mutex> lk(s.mu);
     if (!load(s)) return false;
     if (!in.hudless.image || !in.depth.image || !in.output.image) return false;
-    NVSDK_NGX_Parameter* p = s.params;
+    NVSDK_NGX_Parameter* p = s.core.params;
     if (!s.feature || s.width != in.output.width || s.height != in.output.height) {
-        if (s.feature) s.release(s.feature);
+        if (s.feature) s.core.release(s.feature);
         s.feature = nullptr;
         p->Set("Latewarp.Output.Width", in.output.width);
         p->Set("Latewarp.Output.Height", in.output.height);
-        const NVSDK_NGX_Result r = s.create(device, cb, kLatewarp, p, &s.feature);
+        const NVSDK_NGX_Result r = s.core.create(device, cb, kLatewarp, p, &s.feature);
         if (NVSDK_NGX_FAILED(r) || !s.feature) {
             NXLOG_W(kTag, "Frame Warp off: NVIDIA's runtime refused the feature at %ux%u (0x%08x)", in.output.width, in.output.height,
                     static_cast<unsigned>(r));
@@ -157,11 +87,11 @@ bool framewarp_evaluate(VkDevice device, VkCommandBuffer cb, const WarpInputs& i
         s.height = in.output.height;
         NXLOG_I(kTag, "Frame Warp: feature created at %ux%u", s.width, s.height);
     }
-    p->Set("Latewarp.HudlessColor", static_cast<void*>(resource(s.hudless, in.hudless, false)));
-    p->Set("Depth", static_cast<void*>(resource(s.depth, in.depth, false)));
+    p->Set("Latewarp.HudlessColor", static_cast<void*>(ngx_resource(s.hudless, in.hudless, false)));
+    p->Set("Depth", static_cast<void*>(ngx_resource(s.depth, in.depth, false)));
     p->Set("MotionVectors", static_cast<void*>(nullptr));
     p->Set("Latewarp.NoWarpMask", static_cast<void*>(nullptr));
-    p->Set("Output", static_cast<void*>(resource(s.output, in.output, true)));
+    p->Set("Output", static_cast<void*>(ngx_resource(s.output, in.output, true)));
     p->Set("Latewarp.Backbuffer", static_cast<void*>(nullptr));
     p->Set("Latewarp.UIColorAlpha", static_cast<void*>(nullptr));
     // zeros: the whole of each image
@@ -178,7 +108,7 @@ bool framewarp_evaluate(VkDevice device, VkCommandBuffer cb, const WarpInputs& i
     // @invariant 1 makes the runtime return the picture unturned
     p->Set("Latewarp.IsRenderedFrame", 0u);
     p->Set("Latewarp.FrameID", ++s.frame_id);
-    const NVSDK_NGX_Result r = s.evaluate(cb, s.feature, p, nullptr);
+    const NVSDK_NGX_Result r = s.core.evaluate(cb, s.feature, p, nullptr);
     if (NVSDK_NGX_FAILED(r)) {
         NXLOG_W(kTag, "Frame Warp: evaluate failed (0x%08x), off", static_cast<unsigned>(r));
         s.usable = false;
@@ -207,7 +137,7 @@ void framewarp_shutdown() {
     State& s = st();
     std::lock_guard<std::mutex> ngx(ngx_mutex());
     std::lock_guard<std::mutex> lk(s.mu);
-    if (s.feature && s.release) s.release(s.feature);
+    if (s.feature && s.core.release) s.core.release(s.feature);
     s.feature = nullptr;
     s.width = s.height = 0;
 }

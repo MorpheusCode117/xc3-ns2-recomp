@@ -13,27 +13,32 @@
 #include <thread>
 #include <vector>
 
+#include "extras/framegen.h"
+#include "extras/framegen_dlss.h"
 #include "extras/taau.h"
 #include "nvn_hudless.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
+#include "nxrt/platform.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
 
-constexpr const char* kTag = "framewarp";
+constexpr const char* kTag = "presenter";
 constexpr int kSlots = 3;   // the newest, the one on screen, the one being filled
 constexpr uint32_t kMarginShare = 8;   // the margin at each edge is this part of the picture
 constexpr uint64_t kRepeatNs = 50000000ull;   // a picture without a successor is shown again this often
 
 struct Slot {
     TrackedImage finished, depth, ui_mask;    // as the screen shows them; ui_mask: alpha 1 where the UI is
+    TrackedImage generated;                   // DLSS Frame Generation: the picture between the frame before and finished
     TrackedImage hudless, wide_depth;         // with a mirrored margin: a turned picture reaches beyond the screen's edges
     bool depth_inverted = false;
     int depth_mode = 0;    // scene_depth_mode(): 2 and 3 are NVN's -1..1 clip depth
     uint64_t sim = 0;      // the Reflex simulation id of its frame (0: none)
-    bool with_ui = false, has_camera = false;
+    bool with_ui = false, has_camera = false, has_generated = false;
+    uint64_t interval_ns = 0;   // average time between game pictures when it was filled
     extras::WarpCamera camera;
     VkRect2D picture = {};
     VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -41,6 +46,8 @@ struct Slot {
     uint64_t read = 0;     // read timeline value of the last present that read it
     uint64_t frame = 0;    // the game frame it holds (counted from 1)
 };
+
+enum class Show { Generated, Game, Again };   // Again: a picture without a successor
 
 struct DepthSource {
     VkImage image = VK_NULL_HANDLE;
@@ -57,6 +64,7 @@ struct State {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkSemaphore fill_timeline = VK_NULL_HANDLE, read_timeline = VK_NULL_HANDLE;
     uint64_t fill_value = 0, frames = 0;
+    uint64_t last_fill_ns = 0, interval_ns = 0;
     int filling = -1;
     bool filled_ok = false;
     // @invariant the fill's Frame has no descriptor slot for Frame::alloc_set: the mask pass keeps its own ring
@@ -79,7 +87,9 @@ struct State {
     uint64_t read_value = 0, shown_frame = 0, shown_ns = 0;
     // @invariant turned once, when a picture is first shown: turned further at each repeat, near things and then the whole image shake
     extras::WarpCameras shown_cameras;
-    uint64_t warps = 0, repeats = 0, presents = 0, reported_ns = 0;   // since reported_ns
+    uint64_t warps = 0, repeats = 0, generated = 0, presents = 0, reported_ns = 0;   // since reported_ns
+    uint64_t overlay_ns = 0;
+    uint32_t overlay_game = 0, overlay_generated = 0;   // since overlay_ns
 
     // published by the presenter
     std::atomic<uint32_t> width{0}, height{0};
@@ -151,8 +161,8 @@ VkDescriptorSet next_mask_set(State& s, extras::Taau* taau) {
     return s.mask_sets[s.next_mask_set++ % PresentPass::kSetRing];
 }
 
-extras::WarpImage warp_image(const gfx::Image& i) {
-    extras::WarpImage w;
+extras::NgxImage ngx_image(const gfx::Image& i) {
+    extras::NgxImage w;
     w.image = i.image;
     w.view = i.view;
     w.format = i.format;
@@ -266,14 +276,13 @@ void copy_with_margin(VkCommandBuffer cb, VkImage source, VkRect2D picture, VkIm
     vkCmdBlitImage(cb, source, VK_IMAGE_LAYOUT_GENERAL, wide, VK_IMAGE_LAYOUT_GENERAL, 9, regions, VK_FILTER_NEAREST);
 }
 
-void show_finished(State& s, const Slot& sl, const gfx::FrameInfo& fi) {
-    const VkImage finished = sl.finished.img.image;
-    image_barrier(fi.cmd, finished, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+void show_whole(State& s, const gfx::Image& picture, const gfx::FrameInfo& fi) {
+    image_barrier(fi.cmd, picture.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const int32_t whole[4] = {0, 0, 0, 0};
-    const VkExtent2D size = {sl.finished.img.extent.width, sl.finished.img.extent.height};
+    const VkExtent2D size = {picture.extent.width, picture.extent.height};
     s.pass.set_flip_y(false);
-    s.pass.record(fi.cmd, fi.view, fi.extent, sl.finished.img.view, size, whole, false);
-    image_barrier(fi.cmd, finished, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    s.pass.record(fi.cmd, fi.view, fi.extent, picture.view, size, whole, false);
+    image_barrier(fi.cmd, picture.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
 }
 
 // The turned scene where the mask is clear, the finished picture where the UI is.
@@ -313,10 +322,10 @@ bool show_warped(State& s, const Slot& sl, const gfx::FrameInfo& fi) {
     memory_barrier(fi.cmd);
     image_barrier(fi.cmd, s.output.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     extras::WarpInputs in;
-    in.hudless = warp_image(sl.hudless.img);
-    in.depth = warp_image(sl.wide_depth.img);
+    in.hudless = ngx_image(sl.hudless.img);
+    in.depth = ngx_image(sl.wide_depth.img);
     in.depth_inverted = sl.depth_inverted;
-    in.output = warp_image(s.output);
+    in.output = ngx_image(s.output);
     in.cameras = s.shown_cameras;
     widen(in.cameras.rendered_view_to_clip, sl.picture.extent);
     widen(in.cameras.target_view_to_clip, sl.picture.extent);
@@ -335,7 +344,34 @@ bool show_warped(State& s, const Slot& sl, const gfx::FrameInfo& fi) {
     return true;
 }
 
-void present_slot(State& s, int index, bool fresh) {
+void report(State& s, Show show, bool warped) {
+    s.warps += warped ? 1 : 0;
+    s.repeats += show == Show::Again ? 1 : 0;
+    s.generated += show == Show::Generated ? 1 : 0;
+    s.overlay_generated += show == Show::Generated ? 1 : 0;
+    s.overlay_game += show == Show::Game ? 1 : 0;
+    s.presents += 1;
+    const uint64_t now = FrameLimiter::now_ns();
+    const bool generates = extras::framegen_dlss();
+    const double overlay_s = static_cast<double>(now - s.overlay_ns) * 1e-9;
+    if (generates && overlay_s >= 0.5) {
+        extras::framegen_dlss_shown(s.overlay_game / overlay_s, (s.overlay_game + s.overlay_generated) / overlay_s, s.overlay_generated > 0);
+        s.overlay_game = s.overlay_generated = 0;
+        s.overlay_ns = now;
+    }
+    const double seconds = static_cast<double>(now - s.reported_ns) * 1e-9;
+    if (seconds <= 5.0) return;
+    if (generates)
+        NXLOG_I(kTag, "DLSS Frame Generation: %.1f pictures shown per second, %.1f of them generated, %llu shown again", s.presents / seconds,
+                s.generated / seconds, static_cast<unsigned long long>(s.repeats));
+    else
+        NXLOG_I(kTag, "Frame Warp: %llu pictures shown in 5 s, %llu warped, %llu between game frames", static_cast<unsigned long long>(s.presents),
+                static_cast<unsigned long long>(s.warps), static_cast<unsigned long long>(s.repeats));
+    s.presents = s.warps = s.repeats = s.generated = 0;
+    s.reported_ns = now;
+}
+
+void present_slot(State& s, int index, Show show) {
     Slot& sl = s.slots[index];
     gfx::Renderer* rend = renderer();
     // @invariant set before trying: a slot that cannot be shown (minimised) waits for the next repeat instead of spinning
@@ -350,14 +386,14 @@ void present_slot(State& s, int index, bool fresh) {
     s.width = fi.extent.width;
     s.height = fi.extent.height;
     s.format = static_cast<int>(fi.format);
-    if (fresh && sl.has_camera) s.shown_cameras = extras::framewarp_cameras_now(sl.camera, sl.depth_mode >= 2);
+    if (show == Show::Game && sl.has_camera) s.shown_cameras = extras::framewarp_cameras_now(sl.camera, sl.depth_mode >= 2);
     const bool pass_ready = ensure_pass(s, fi.format);
     const bool warped = pass_ready && sl.has_camera && show_warped(s, sl, fi);
-    if (pass_ready && !warped) show_finished(s, sl, fi);
+    if (pass_ready && !warped) show_whole(s, show == Show::Generated ? sl.generated.img : sl.finished.img, fi);
     if (sl.has_camera) rend->set_scene_depth(sl.depth.img.view, VK_IMAGE_LAYOUT_GENERAL, false, sl.depth_mode);
-    // @invariant a picture shown again has no simulated frame: it must not take the next game frame's Reflex id
+    // @invariant a picture shown again or generated has no simulated frame: it must not take the next game frame's Reflex id
     if (extras::LowLatency* ll = extras::lowlat()) {
-        if (fresh) ll->mark_next_present_shows(sl.sim);
+        if (show == Show::Game) ll->mark_next_present_shows(sl.sim);
         else ll->mark_next_present_extra();
     }
     gfx::Renderer::SubmitPrefix pre;
@@ -372,17 +408,21 @@ void present_slot(State& s, int index, bool fresh) {
     rend->end_frame(&pre);
     // @invariant the slot's next fill waits on this value on the GPU: it must be signalled even when the submit failed
     if (!pre.submitted && !device().device_lost()) signal_timeline(s.read_timeline, s.read_value);
-    s.warps += warped ? 1 : 0;
-    s.repeats += fresh ? 0 : 1;
-    s.presents += 1;
-    const uint64_t now = FrameLimiter::now_ns();
-    const bool report_due = now - s.reported_ns > 5000000000ull;
-    if (!report_due) return;
-    NXLOG_I(kTag, "Frame Warp: %llu pictures shown in 5 s, %llu warped, %llu between game frames",
-            static_cast<unsigned long long>(s.presents), static_cast<unsigned long long>(s.warps),
-            static_cast<unsigned long long>(s.repeats));
-    s.presents = s.warps = s.repeats = 0;
-    s.reported_ns = now;
+    report(s, show, warped);
+}
+
+// Between a generated picture and its game picture: until half a game frame after the generated one was shown.
+void wait_half_a_frame(State& s, uint64_t interval_ns) {
+    const float refresh_hz = platform::display_refresh_hz();
+    const uint64_t refresh_ns = refresh_hz > 0.0f ? static_cast<uint64_t>(1e9 / refresh_hz) : 0;
+    // @invariant half a refresh early: vsync shows a picture at the next refresh, so one given on time lands a refresh late half the time
+    const uint64_t early_ns = refresh_ns / 2;
+    const uint64_t half_ns = interval_ns / 2;
+    if (half_ns <= early_ns) return;
+    const uint64_t due = s.shown_ns + half_ns - early_ns;
+    std::unique_lock<std::mutex> lk(s.mu);
+    for (uint64_t now = FrameLimiter::now_ns(); now < due && !s.stop; now = FrameLimiter::now_ns())
+        s.cv.wait_for(lk, std::chrono::nanoseconds(due - now));
 }
 
 void presenter_loop() {
@@ -420,7 +460,12 @@ void presenter_loop() {
             }
             s.shown = index;
         }
-        present_slot(s, index, fresh);
+        const bool generated_first = fresh && s.slots[index].has_generated;
+        if (generated_first) {
+            present_slot(s, index, Show::Generated);
+            wait_half_a_frame(s, s.slots[index].interval_ns);
+        }
+        present_slot(s, index, fresh ? Show::Game : Show::Again);
     }
 }
 
@@ -444,7 +489,7 @@ bool set_up(State& s) {
     const VkResult buffers_made = pool_made == VK_SUCCESS ? vkAllocateCommandBuffers(device().device(), &ai, cbs) : pool_made;
     const bool timelines_made = s.fill_timeline && s.read_timeline;
     if (!timelines_made || buffers_made != VK_SUCCESS) {
-        NXLOG_E(kTag, "Frame Warp: the presenter's semaphores or command buffers were not made: the picture is shown unwarped");
+        NXLOG_E(kTag, "the presenter's semaphores or command buffers were not made: the render thread shows the pictures");
         return false;
     }
     for (int i = 0; i < kSlots; ++i) s.slots[i].cb = cbs[i];
@@ -456,7 +501,7 @@ bool set_up(State& s) {
     s.presenter = std::thread(presenter_loop);
     s.set_up = true;
     s.setup_failed = false;
-    NXLOG_I(kTag, "Frame Warp: the presenter thread shows the pictures (the render thread only fills them)");
+    NXLOG_I(kTag, "the presenter thread shows the pictures (the render thread only fills them)");
     return true;
 }
 
@@ -467,6 +512,20 @@ void stop_presenter(State& s) {
     }
     s.cv.notify_all();
     if (s.presenter.joinable()) s.presenter.join();
+}
+
+// DLSS Frame Generation: the picture between the frame before and this one.
+void generate_between(Slot& sl, VkCommandBuffer cb, const gfx::FrameInfo& fi) {
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const bool made = sl.generated.ensure(fi.extent, fi.format, usage, "frame generation picture");
+    if (made) {
+        sl.generated.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        sl.generated.to(cb, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    memory_barrier(cb);
+    const bool hdr = extras::hdr_state().output != extras::OutputKind::Sdr8;
+    sl.has_generated = extras::framegen_dlss_generate(cb, ngx_image(sl.finished.img), ngx_image(sl.generated.img), hdr);
+    memory_barrier(cb);
 }
 
 }  // namespace
@@ -481,7 +540,7 @@ void fw_note_depth(VkImage depth, VkExtent2D size, bool depth_inverted) {
 
 bool fw_presenter_owns() {
     State& s = state();
-    const bool wanted = extras::framewarp_ready() && !device().device_lost();
+    const bool wanted = (extras::framewarp_ready() || extras::dlss_fg_ready()) && !device().device_lost();
     if (!wanted && s.set_up) {
         stop_presenter(s);
         if (gfx::Renderer* rend = renderer()) rend->present_on_own_queue(false);
@@ -554,6 +613,12 @@ void fw_fill_end(Texture* presented, Frame& f, const gfx::FrameInfo& fi, VkImage
     memory_barrier(f.cb);
     draw_into(sl.finished, src);
     s.filled_ok = true;
+    sl.has_generated = false;
+    if (extras::framegen_dlss()) {
+        sl.has_camera = false;
+        generate_between(sl, f.cb, fi);
+        return;
+    }
     const DepthSource depth = s.depth;
     s.depth = DepthSource();
     const bool camera = at.camera && at.camera->valid;
@@ -660,6 +725,11 @@ void fw_fill_submit(gfx::Renderer::SubmitPrefix* pre) {
     }
     sl.filled = fill_value;
     if (!s.filled_ok) return;
+    const uint64_t now = FrameLimiter::now_ns();
+    const uint64_t since_last = (std::min)(now - s.last_fill_ns, kRepeatNs);
+    s.last_fill_ns = now;
+    s.interval_ns = s.interval_ns ? (s.interval_ns * 7 + since_last) / 8 : since_last;
+    sl.interval_ns = s.interval_ns;
     sl.frame = ++s.frames;
     {
         std::lock_guard<std::mutex> lk(s.mu);
@@ -680,7 +750,7 @@ void fw_shutdown() {
     wait_timeline(s.read_timeline, s.read_value);
     wait_timeline(s.fill_timeline, s.fill_value);
     for (Slot& sl : s.slots)
-        for (TrackedImage* t : {&sl.finished, &sl.hudless, &sl.ui_mask, &sl.depth, &sl.wide_depth})
+        for (TrackedImage* t : {&sl.finished, &sl.generated, &sl.hudless, &sl.ui_mask, &sl.depth, &sl.wide_depth})
             if (t->img.image) device().destroy_image(t->img);
     if (s.drawn_hudless.img.image) device().destroy_image(s.drawn_hudless.img);
     s.drawn_hudless = TrackedImage();
@@ -694,6 +764,7 @@ void fw_shutdown() {
     if (s.fill_timeline) vkDestroySemaphore(dev, s.fill_timeline, nullptr);
     if (s.read_timeline) vkDestroySemaphore(dev, s.read_timeline, nullptr);
     extras::framewarp_shutdown();
+    extras::dlss_fg_release();
     for (Slot& sl : s.slots) sl = Slot();
     s.pool = VK_NULL_HANDLE;
     s.mask_pool = VK_NULL_HANDLE;

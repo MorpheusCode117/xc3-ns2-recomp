@@ -18,6 +18,7 @@
 #include "nxrt/lowlat.h"
 #include "nxrt/platform.h"
 #include "extras/framegen.h"
+#include "extras/framegen_dlss.h"
 #include "extras/hdr_live.h"
 #include "extras/hdr_capture.h"
 #include "extras/hdr_math.h"
@@ -253,6 +254,7 @@ struct Renderer::Impl {
     // -- present mode resolution
     PresentMode resolve(PresentMode want) const {
         if (headless) return want;
+        if (extras::dlss_fg_available()) return PresentMode::Fifo;   // generated pictures are paced by vsync
         auto has = [&](PresentMode m) { return std::find(supported_modes.begin(), supported_modes.end(), to_vk(m)) != supported_modes.end(); };
         if (has(want)) return want;
         switch (want) {
@@ -577,7 +579,7 @@ struct Renderer::Impl {
         dirty = false;
         st.swapchain_creates++;
         NXLOG_I(kTag, "swapchain %ux%u, %u images, format %d, color space %d (%s), present mode %s%s", ext.width, ext.height, count, static_cast<int>(format),
-                static_cast<int>(color_space), extras::output_kind_name(kind), present_mode_name(active), active != requested ? " (requested mode not available)" : "");
+                static_cast<int>(color_space), extras::output_kind_name(kind), present_mode_name(active), active != requested ? " (requested mode not used)" : "");
         return true;
     }
 

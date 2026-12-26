@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Frame Warp at the present: the render thread fills one of three slots per game frame, a presenter thread owns the swapchain and
-// shows each slot once, warped to the newest camera input.
+// The presenter thread of Frame Warp and DLSS Frame Generation: the render thread fills one of three slots per game frame, this thread owns
+// the swapchain. Frame Warp shows each slot once, warped to the newest camera input; DLSS Frame Generation shows the slot's generated
+// picture and, half a game frame later, the game's own.
 #pragma once
 
 #include <functional>

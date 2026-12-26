@@ -488,7 +488,8 @@ struct Overlay::Impl {
     void shutdown_perf_hud();
     void draw_counter(const FrameInfo& f, double now_s);
     void draw_perf_hud(const FrameInfo& f, double now_s);
-    // The "Preparing shaders" progress bar: shown once the backlog has stood for a second and a half, gone a second after it is empty.
+    // The "Preparing shaders" progress bar of the start: shown once the backlog has stood for a second and a half, gone for good a second
+    // after it is empty (shaders found later are prepared without a word).
     bool note_enabled = true;
     bool note_read = false;
     double note_since_s = -1.0, note_empty_s = -1.0;
@@ -1967,10 +1968,9 @@ bool Overlay::Impl::note_visible(double now_s) {
         note_peak = std::max(note_peak, pending);
         return now_s - note_since_s >= 1.5;
     }
-    if (note_since_s < 0) return false;
     if (note_empty_s < 0) note_empty_s = now_s;
-    if (now_s - note_empty_s >= 1.0) { note_since_s = -1.0; return false; }
-    return now_s - note_since_s >= 1.5;
+    if (now_s - note_empty_s >= 1.0) { note_enabled = false; return false; }
+    return note_since_s >= 0 && now_s - note_since_s >= 1.5;
 }
 
 void Overlay::Impl::draw_note(const FrameInfo& f) {
