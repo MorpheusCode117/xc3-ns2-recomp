@@ -3820,6 +3820,9 @@ int main(int argc, char **argv) {
     // console paces such a title by its present interval; XC3 never asks for one, so [nvn] present_interval_hz supplies the rate and
     // the frame limiter (above) holds it. NXRT_NVN_PRESENT_INTERVAL_HZ=0 turns pacing off, =60 asks for 60.
     if (!nxrt::config_has("nvn", "present_interval_hz")) nxrt::config_set("nvn", "present_interval_hz", "30");
+    // Fewer, larger write-watch queries per submit, and pages that are rarely written left out of them (nvn_gpu_pool.cpp, write_watch.cpp).
+    if (!nxrt::config_has("memory", "vamm_run_reserve")) nxrt::config_set("memory", "vamm_run_reserve", "1");
+    if (!nxrt::config_has("memory", "ww_hot_cold")) nxrt::config_set("memory", "ww_hot_cold", "1");
     // [system] language. Monolith dev_setting refuses the zh-Hans the host reports, so a language left to the host (empty or
     // "auto", which falls to controls.ini and then Windows) becomes American English. A language named in nxrt.ini or by
     // NXRT_SYSTEM_LANGUAGE stays: the launcher hands nxrt.ini's over as the env value, and a game started without the launcher
