@@ -22,6 +22,7 @@
 #include "extras/hdr_live.h"
 #include "extras/hdr_capture.h"
 #include "extras/hdr_math.h"
+#include "extras/hdr_samples.h"
 #include "extras/screen_times.h"
 #include "extras/win_display.h"
 #include "vk_gauges.h"
@@ -210,6 +211,7 @@ struct Renderer::Impl {
     std::vector<uint8_t>* cap_out = nullptr;
     uint32_t* cap_w = nullptr;
     uint32_t* cap_h = nullptr;
+    std::unique_ptr<extras::HdrSampler> sampler;
 
     RendererStats st;
 
@@ -632,6 +634,7 @@ struct Renderer::Impl {
 
     void destroy_all() {
         dev->wait_idle();
+        sampler.reset();
         probe_stop_join();
         for (auto& s : slots) {
             if (s.queries) { vkDestroyQueryPool(vk(), s.queries, nullptr); vk_gauge_query_pools().sub(1); }
@@ -680,6 +683,7 @@ std::unique_ptr<Renderer> Renderer::create(Device& dev, const RendererDesc& desc
     s.decide_output();
     s.latency = std::make_unique<extras::LowLatency>(dev);
     extras::lowlat_set(s.latency.get());
+    s.sampler = extras::HdrSampler::create(dev);
     if (!s.create_slots()) {
         if (error) *error = "could not create the frame slots";
         return nullptr;
@@ -745,6 +749,7 @@ bool Renderer::begin_frame(FrameInfo* out) {
         return false;
     }
     s.read_timestamps(slot);
+    if (s.sampler) s.sampler->finish_copy(s.cur_slot);
 
     uint32_t idx = 0;
     if (s.headless) {
@@ -820,7 +825,8 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     s.info.scene_depth_view = VK_NULL_HANDLE;
     s.info.scene_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    const bool capturing = s.cap_pending.load(std::memory_order_acquire) && (s.headless || s.capture_supported);
+    const bool can_copy = s.headless || s.capture_supported;
+    const bool capturing = can_copy && s.cap_pending.load(std::memory_order_acquire);
     Buffer cap;
     const uint32_t w = s.extent.width, h = s.extent.height;
     const uint32_t bpp = s.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u;
@@ -830,7 +836,10 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             if (!s.cap_path.empty()) g_png_writes.fetch_sub(1);
         }
     }
-    if (cap) {
+    const bool may_sample = can_copy && !capturing && s.sampler;
+    const VkBuffer sample = may_sample ? s.sampler->begin_copy(s.cur_slot, s.frame_number, s.extent, s.format) : VK_NULL_HANDLE;
+    const VkBuffer picture = cap ? cap.buffer : sample;
+    if (picture) {
         barrier(slot.cmd, t.image, kColorAtt, kTransferSrc);
         VkBufferImageCopy2 region = {VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -838,7 +847,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         VkCopyImageToBufferInfo2 ci = {VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
         ci.srcImage = t.image;
         ci.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        ci.dstBuffer = cap.buffer;
+        ci.dstBuffer = picture;
         ci.regionCount = 1;
         ci.pRegions = &region;
         vkCmdCopyImageToBuffer2(slot.cmd, &ci);

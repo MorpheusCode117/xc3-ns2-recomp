@@ -344,11 +344,11 @@ double cpu_hdr_grey(uint8_t v, const float* adj, double ratio) {
 }
 
 // The UI split's two pictures, both uploaded: the copy before the UI into r.scene, the presented picture into r.src.
-bool upload_scene_and_final(Rig& r, const std::vector<uint8_t>& scene, const std::vector<uint8_t>& fin) {
-    if (!upload_source(r, VK_FORMAT_R8G8B8A8_SRGB, 8, 8, scene)) return false;
+bool upload_scene_and_final(Rig& r, const std::vector<uint8_t>& scene, const std::vector<uint8_t>& fin, VkFormat format = VK_FORMAT_R8G8B8A8_SRGB) {
+    if (!upload_source(r, format, 8, 8, scene)) return false;
     r.scene = r.src;
     r.src = gfx::Image();
-    return upload_source(r, VK_FORMAT_R8G8B8A8_SRGB, 8, 8, fin);
+    return upload_source(r, format, 8, 8, fin);
 }
 
 // 8x8 white with UI on the right half: the presented picture is white everywhere, the copy before the UI is grey for x >= 4.
@@ -1035,15 +1035,15 @@ NXTEST(hdr10_kept_highlights) {
                           })));
     REQUIRE(make_dst(r, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 8, 4));
     auto srgb = [](double e) { return e <= 0.04045 ? e / 12.92 : std::pow((e + 0.055) / 1.055, 2.4); };
-    struct Case { float peak; bool deband, power_22; float contrast; };
-    for (const Case c : {Case{600.0f, false, true, 0.0f}, Case{400.0f, false, true, 0.0f}, Case{1000.0f, false, true, 0.0f}, Case{1000.0f, false, false, 0.0f},
-                         Case{1000.0f, false, true, 0.6f}, Case{1000.0f, true, true, 0.0f}, Case{5000.0f, false, true, 0.0f}}) {
+    struct Case { float peak; bool deband, power_22, wide; };   // wide: Vivid leaves greys alone
+    for (const Case c : {Case{600.0f, false, true, false}, Case{400.0f, false, true, false}, Case{1000.0f, false, true, false}, Case{1000.0f, false, false, false},
+                         Case{1000.0f, true, true, true}, Case{1000.0f, true, true, false}, Case{5000.0f, false, true, false}}) {
         hdr::OutputParams p = base_params(r, 8, 8);
         p.out = hdr::OutputKind::Hdr10;
         p.src_linear = true;
         p.src_encoded = true;
         p.src_power_22 = c.power_22;
-        p.highlight_contrast = c.contrast;
+        p.wide_color = c.wide;
         p.deband = c.deband;   // its noise must leave the highlights above white alone
         p.paper_white_nits = 200.0f;
         p.peak_nits = c.peak;
@@ -1053,13 +1053,70 @@ NXTEST(hdr10_kept_highlights) {
         REQUIRE(hdr::decode_hdr_capture(hdr::CaptureFormat::A2B10G10R10, got.data(), 8, 8, 200.0f, &lin, nullptr, nullptr, nullptr));
         for (uint32_t x = 0; x < 8; ++x) {
             const double light = !c.power_22 && enc[x] <= 1.0f ? srgb(enc[x]) : std::pow(enc[x], 2.2);
-            const double stops = light > 0.25 ? std::log2(light / 0.25) : 0.0;
-            const double lifted = light * std::exp2(c.contrast * stops * stops / (stops + 0.5));
-            const double want = rolled_off_nits(lifted * 200.0, 200.0, c.peak) / 200.0;
+            const double want = rolled_off_nits(light * 200.0, 200.0, c.peak) / 200.0;
             const double g = lin[(3 * 8 + x) * 3 + 1];
-            std::printf("    peak %.0f, deband %d, power %d, contrast %.1f, encoded %.2f: %.4f (want %.4f)\n", c.peak, c.deband ? 1 : 0, c.power_22 ? 1 : 0, c.contrast, enc[x], g, want);
+            std::printf("    peak %.0f, deband %d, power %d, wide %d, encoded %.2f: %.4f (want %.4f)\n", c.peak, c.deband ? 1 : 0, c.power_22 ? 1 : 0, c.wide ? 1 : 0, enc[x], g, want);
             CHECK(close_to(g, want, 0.02, c.deband ? 0.01 : 0.003));
         }
+    }
+}
+
+// The style Vivid (wide_color): the scene's strong colours reach into P3 at the same luminance, skin stays, and a UI drawn over the scene keeps its
+// BT.709 colours. Without it every colour stays inside BT.709, highlights included.
+NXTEST(hdr_wide_color) {
+    Rig r;
+    Teardown td{r};
+    if (!make_device(r)) {
+        nxtest::skip("no headless Vulkan device");
+        return;
+    }
+    if (!formats_supported(*r.dev, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT) ||
+        !formats_supported(*r.dev, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
+        nxtest::skip("needed format not supported");
+        return;
+    }
+    // display-encoded columns: red, green, yellow, light skin, a bright green, a bright orange, and red and green UI over the scene
+    const float scene[8][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {1, 1, 0, 1}, {0.76f, 0.59f, 0.51f, 1}, {0.2f, 4.0f, 0.3f, 1}, {2.6f, 1.2f, 0.1f, 1}, {0, 1, 0, 1}, {1, 0, 0, 1}};
+    const float ui[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};   // opaque: no share of the scene is left in the alpha
+    const auto before_ui = pack_half_rgba(8, 8, [&](uint32_t x, uint32_t, float* v) { std::copy(scene[x], scene[x] + 4, v); });
+    const auto shown = pack_half_rgba(8, 8, [&](uint32_t x, uint32_t, float* v) { std::copy(x < 6 ? scene[x] : ui[x - 6], (x < 6 ? scene[x] : ui[x - 6]) + 4, v); });
+    REQUIRE(upload_scene_and_final(r, before_ui, shown, VK_FORMAT_R16G16B16A16_SFLOAT));
+    for (const bool is_hdr10 : {false, true}) {
+        REQUIRE(remake_dst(r, is_hdr10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT, 8, is_hdr10 ? 4 : 8));
+        std::vector<float> pictures[2];
+        for (const bool wide : {false, true}) {
+            hdr::OutputParams p = base_params(r, 8, 8);
+            p.out = is_hdr10 ? hdr::OutputKind::Hdr10 : hdr::OutputKind::ScRgb;
+            p.src_linear = p.src_encoded = p.src_power_22 = true;
+            p.scene = r.scene.view;
+            p.wide_color = wide;
+            p.deband = true;   // its noise must not put the colours back into BT.709
+            p.paper_white_nits = 200.0f;
+            p.peak_nits = 1000.0f;
+            std::vector<uint8_t> got;
+            CHECK_EQ(run_pass(r, p, &got), is_hdr10 ? 2 : 3);
+            const hdr::CaptureFormat format = is_hdr10 ? hdr::CaptureFormat::A2B10G10R10 : hdr::CaptureFormat::Rgba16F;
+            REQUIRE(hdr::decode_hdr_capture(format, got.data(), 8, 8, 200.0f, &pictures[wide], nullptr, nullptr, nullptr));
+        }
+        const auto luminance = [](const float* c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+        for (uint32_t x = 0; x < 8; ++x) {
+            const float* plain = &pictures[0][(3 * 8 + x) * 3];
+            const float* wide = &pictures[1][(3 * 8 + x) * 3];
+            const double lowest = std::min({wide[0], wide[1], wide[2]}), largest_2020 = std::max({0.6274 * wide[0] + 0.3293 * wide[1] + 0.0433 * wide[2], 0.0691 * wide[0] + 0.9195 * wide[1] + 0.0114 * wide[2]});
+            std::printf("    column %u: %.3f %.3f %.3f, P3 %.3f %.3f %.3f\n", x, plain[0], plain[1], plain[2], wide[0], wide[1], wide[2]);
+            CHECK(std::min({plain[0], plain[1], plain[2]}) >= (is_hdr10 ? -0.01f : 0.0f));   // 10 bits round
+            CHECK(largest_2020 <= 1000.0 / 200.0 * 1.01);
+            const bool reaches_p3 = x < 3 || x == 4 || x == 5;
+            if (!reaches_p3) {   // skin and the UI
+                for (int c = 0; c < 3; ++c) CHECK(close_to(wide[c], plain[c], 0.02, 0.002));
+                continue;
+            }
+            CHECK(lowest < -0.02);
+            if (x < 3) CHECK(close_to(luminance(wide), luminance(plain), 0.02, 0.001));   // under the roll-off
+        }
+        // the corner itself: BT.709 red becomes P3 red, whose BT.709 values are (1.2249, -0.0421, -0.0196) times its luminance factor
+        const float* red = &pictures[1][3 * 8 * 3];
+        CHECK(close_to(red[1] / red[0], -0.042057 / 1.22494, 0.05, 0.002));
     }
 }
 

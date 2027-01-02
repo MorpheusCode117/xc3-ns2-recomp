@@ -48,6 +48,7 @@
 #include "nxrt/log.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_pipeline.h"
+#include "extras/hdr_nvn.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
@@ -145,6 +146,23 @@ void normalise_xfb(Rec& r) {
     r.h[1] = 0;
     r.uint_samplers = 0;
     r.rest[offsetof(GraphicsKey, sdr_tone_map) - kStageBytes] = 0;
+    r.rest[offsetof(GraphicsKey, cut_negative) - kStageBytes] = 0;
+}
+
+// Records of both scene precisions ([hdr] scene_precision) become the key a draw into the scene asks for with the one of this run.
+void use_scene_precision(Rec& r) {
+    const bool is_full = extras::hdr_scene_in_full_precision();
+    uint32_t formats[8];
+    uint8_t& cut = r.rest[offsetof(GraphicsKey, cut_negative) - kStageBytes];
+    uint8_t* const kept_formats = r.rest + offsetof(GraphicsKey, color_format) - kStageBytes;
+    std::memcpy(formats, kept_formats, sizeof formats);
+    for (uint32_t i = 0; i < 8; ++i) {
+        const bool is_scene_light = formats[i] == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || (cut >> i & 1u);
+        if (is_scene_light) formats[i] = is_full ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+        if (is_scene_light && is_full && !is_stream_out(r)) cut |= static_cast<uint8_t>(1u << i);
+    }
+    if (!is_full) cut = 0;
+    std::memcpy(kept_formats, formats, sizeof formats);
 }
 
 // The record of the key a draw asks for: records that differ only in unused blend settings become the same one.
@@ -328,6 +346,8 @@ void load_file() {
     std::unordered_map<uint64_t, size_t> indexes;            // in g_recs, by the digest a draw looks for
     while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
         normalise_xfb(r);
+        g_digests.insert(digest_of(find_asked(r)));          // what a target that stays at 11 bits (cube map, volume) asks for
+        use_scene_precision(r);
         const auto [known, is_new] = indexes.try_emplace(digest_of(find_asked(r)), g_recs.size());
         if (!is_new) {
             Rec& kept = g_recs[known->second];

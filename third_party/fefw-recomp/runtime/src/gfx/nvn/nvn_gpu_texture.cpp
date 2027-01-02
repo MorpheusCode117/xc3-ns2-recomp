@@ -2287,6 +2287,14 @@ bool tex_copy_source_ok(Texture* t) {
     return g && (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && g->layout != VK_IMAGE_LAYOUT_UNDEFINED && shape_of(*t).samples <= 1;
 }
 
+// A format without alpha reads 1 there, also from an image that has the channel
+static VkComponentMapping read_alpha_as_one(VkComponentMapping m) {
+    for (VkComponentSwizzle* c : {&m.r, &m.g, &m.b})
+        if (*c == VK_COMPONENT_SWIZZLE_A) *c = VK_COMPONENT_SWIZZLE_ONE;
+    if (m.a == VK_COMPONENT_SWIZZLE_A || m.a == VK_COMPONENT_SWIZZLE_IDENTITY) m.a = VK_COMPONENT_SWIZZLE_ONE;
+    return m;
+}
+
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     TexGpu* g = tex_or_null(t);
     if (!g) return VK_NULL_HANDLE;
@@ -2300,6 +2308,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
         g->last_req.format == req.format &&
         g->last_req.depth_aspect == req.depth_aspect &&
         g->last_req.component == req.component &&
+        g->last_req.is_storage == req.is_storage &&
         g->last_req.swizzle.r == req.swizzle.r &&
         g->last_req.swizzle.g == req.swizzle.g &&
         g->last_req.swizzle.b == req.swizzle.b &&
@@ -2429,7 +2438,8 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
         g->last_sampled_ok = feature->second;
     }
     if (!g->last_sampled_ok) return bad_view(*t, "view format does not support sampling");
-    const VkImageView v = view_for(*g, req.type, bl, nl, bly, nly, fmt, asp, req.swizzle);
+    const bool has_extra_alpha = g->promoted && g->fmt && g->fmt->channels == 3 && !req.is_storage;
+    const VkImageView v = view_for(*g, req.type, bl, nl, bly, nly, fmt, asp, has_extra_alpha ? read_alpha_as_one(req.swizzle) : req.swizzle);
     if (v) {
         g->last_req = req;
         g->last_req_view = v;

@@ -108,6 +108,7 @@ bool pick_word(const std::string& k, const std::string& v, const std::vector<con
 const std::vector<const char*> kHdrModeWords = {"off", "auto", "on", "native"};
 const std::vector<const char*> kHdrFormatWords = {"auto", "hdr10", "scrgb"};
 const std::vector<const char*> kHdrStyleWords = {"accurate", "vivid"};
+const std::vector<const char*> kScenePrecisionWords = {"limited", "full"};
 const std::vector<const char*> kUpscaleWords = {"off", "fsr1", "fsr3", "dlss", "xess", "nis", "dlaa"};
 const std::vector<const char*> kUpscaleQualityWords = {"native", "quality", "balanced", "performance", "ultra_performance", "custom"};
 const std::vector<const char*> kLatencyWords = {"off", "auto", "on", "boost"};
@@ -547,6 +548,14 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
                 int i = 0;
                 if (!pick_word(k, v, kHdrStyleWords, &i, msg)) return false;
                 h.style = static_cast<extras::HdrStyle>(i);
+                return true;
+            }
+            if (k == "highlight_strength") return set_real(0.0, 1.0, &h.highlight_strength);
+            if (k == "effect_brightness") return set_real(0.0, 2.0, &h.effect_brightness);
+            if (k == "scene_precision") {
+                int i = 0;
+                if (!pick_word(k, v, kScenePrecisionWords, &i, msg)) return false;
+                h.scene_precision = static_cast<extras::ScenePrecision>(i);
                 return true;
             }
             break;
@@ -1023,6 +1032,9 @@ std::string format_settings(const Settings& s) {
     kv("ui_white_nits", num_exact(s.extras.hdr.ui_white_nits));
     kv("deband", flag(s.extras.hdr.deband));
     kv("style", kHdrStyleWords[static_cast<int>(s.extras.hdr.style)]);
+    kv("highlight_strength", num_exact(s.extras.hdr.highlight_strength));
+    kv("effect_brightness", num_exact(s.extras.hdr.effect_brightness));
+    kv("scene_precision", kScenePrecisionWords[static_cast<int>(s.extras.hdr.scene_precision)]);
 
     o += "\n[upscale]\n";
     kv("mode", kUpscaleWords[static_cast<int>(s.extras.upscale.mode)]);

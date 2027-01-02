@@ -44,7 +44,7 @@ layout(push_constant) uniform PushConstants {
                  // z: HDR test pattern (0 none, 1 peak, 2 black, 3 staircase), w: the peak pattern's inner squares in nits
     vec4 hx;     // x: 1 = u_src (and u_scene / u_final) hold display-encoded floats with highlights above 1,
                  // y: 1 = the source was made for a display with a 2.2 power curve (HDR modes decode it with that),
-                 // w: extra contrast of the encoded source's highlights (0 none)
+                 // w: 1 = the scene's strong colours reach into P3 (encoded source)
 } pc;
 
 // Picture controls on a display-encoded signal (0..1 in SDR; above 1 for HDR highlights): black level, contrast around mid grey, saturation
@@ -119,32 +119,32 @@ vec3 roll_off(vec3 signal, float source_top, float display_top) {
     return mix(x, spline, greaterThan(x, vec3(knee))) * source_top;
 }
 
-// The scene's light (BT.709, 1.0 = paper white) fitted to the display, in BT.2020. Half of the result keeps the colour's hue (one factor from
-// the largest channel), half goes toward white like a bright light does (each channel by itself).
+// The factor that fits the scene's light (BT.709, 1.0 = paper white) to the display: from its largest channel in BT.2020, so the colour stays.
+const mat3 TO_2020 = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880, 0.0433, 0.0114, 0.8956);   // column by column
 const float SOURCE_PEAK_NITS = 4000.0;
-vec3 fit_highlights(vec3 c) {
-    const mat3 to_2020 = transpose(mat3(0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956));
-    const mat3 to_709 = transpose(mat3(1.660491, -0.587641, -0.072850, -0.124550, 1.132900, -0.008349, -0.018151, -0.100579, 1.118730));
-    vec3 nits = to_2020 * max(c, vec3(0.0)) * pc.p.y;
+float fit_to_display(vec3 c) {
+    vec3 nits = TO_2020 * c * pc.p.y;
     float largest = max(max(nits.r, nits.g), nits.b);
     float display_top = pq_encode(vec3(pc.p.z)).x;
     // on a dimmer display the source's peak is lowered until the knee is at paper white, so that ordinary white is not dimmed
     float lowest_knee_top = 3.0 * display_top - 2.0 * pq_encode(vec3(pc.p.y)).x;
     float source_top = max(min(pq_encode(vec3(SOURCE_PEAK_NITS)).x, lowest_knee_top), display_top);
     float signal = pq_encode(vec3(largest)).x;
-    if (signal <= 1.5 * display_top - 0.5 * source_top) return c;
-    vec3 same_hue = nits * (pq_decode(roll_off(vec3(signal), source_top, display_top)).x / largest);
-    vec3 to_white = pq_decode(roll_off(pq_encode(nits), source_top, display_top));
-    return max(to_709 * mix(same_hue, to_white, 0.5), vec3(0.0)) / pc.p.y;
+    if (signal <= 1.5 * display_top - 0.5 * source_top) return 1.0;
+    return pq_decode(roll_off(vec3(signal), source_top, display_top)).x / largest;
 }
 
-// More contrast from a quarter of paper white on, one factor for the three channels: it starts with no slope and grows with the light, so mid
-// greys stay, clouds and glows get brighter and brighter lights more so.
-vec3 lift_highlights(vec3 c) {
-    float stops = log2(max(max(max(c.r, c.g), c.b), 1e-6) / 0.25);
-    return stops > 0.0 ? c * exp2(pc.hx.w * stops * stops / (stops + 0.5)) : c;
+// The colours near the edge of BT.709 moved toward the same place near the edge of P3, at the same luminance. Greys, skin and grass in
+// daylight are too pale for it. The result has negative BT.709 channels where it is outside BT.709.
+vec3 widen(vec3 c) {
+    const mat3 p3_to_709 = transpose(mat3(1.224940, -0.224940, 0.0, -0.042057, 1.042057, 0.0, -0.019638, -0.078636, 1.098274));
+    const vec3 luminance = vec3(0.2126, 0.7152, 0.0722);
+    float largest = max(max(c.r, c.g), c.b), smallest = min(min(c.r, c.g), c.b);
+    if (largest <= 0.0) return c;
+    vec3 wide = p3_to_709 * c;
+    wide *= dot(c, luminance) / dot(wide, luminance);
+    return mix(c, wide, smoothstep(0.6, 1.0, 1.0 - smallest / largest));
 }
-vec3 show_scene(vec3 c) { return fit_highlights(lift_highlights(c)); }
 
 // A texel of u_src, u_scene or u_final to linear light, 1.0 = paper white
 bool is_encoded() { return pc.hx.x > 0.5; }
@@ -172,7 +172,8 @@ vec3 light_code(vec3 light, bool adjust) {
     vec3 code = pow(max(light, vec3(0.0)), vec3(1.0 / 2.2));
     return adjust ? picture(code) : code;
 }
-vec3 show_scene_and_ui(vec3 shown, vec4 final_texel, vec4 scene_texel, bool adjust) {
+// beyond: what P3 adds to the scene's part of the pixel. The UI keeps its BT.709 colours.
+vec3 show_scene_and_ui(vec3 shown, vec4 final_texel, vec4 scene_texel, bool adjust, out vec3 beyond) {
     vec3 fin = light_code(to_linear(final_texel.rgb), adjust), scn = light_code(to_linear(scene_texel.rgb), adjust);
     vec3 difference = abs(fin - scn);
     float changed = smoothstep(0.008, 0.04, max(difference.r, max(difference.g, difference.b)));
@@ -182,7 +183,12 @@ vec3 show_scene_and_ui(vec3 shown, vec4 final_texel, vec4 scene_texel, bool adju
     vec3 room = 1.0 - min(scn, vec3(1.0)) * shares;
     vec3 ui = clamp(fin - scn * shares, vec3(0.0), room);
     vec3 sharpening = pow(max(shown, vec3(0.0)), vec3(1.0 / 2.2)) - fin;
-    vec3 scene_light = show_scene(pow(max(scn + sharpening, vec3(0.0)), vec3(2.2)));
+    vec3 light = pow(max(scn + sharpening, vec3(0.0)), vec3(2.2));
+    vec3 wide = pc.hx.w > 0.5 ? widen(light) : light;
+    float fit = fit_to_display(wide);
+    vec3 scene_light = light * fit;
+    float left = dot(scn, shares) / max(dot(scn, vec3(1.0)), 1e-4);   // of the scene under the UI, however the UI darkens it
+    beyond = (wide - light) * fit * pow(left, 2.2);
     vec3 code = pow(scene_light, vec3(1.0 / 2.2)) * shares + (ui + sharpening * (1.0 - shares)) * pow(pc.ui.x, 1.0 / 2.2);
     return pow(max(code, vec3(0.0)), vec3(2.2));
 }
@@ -235,8 +241,10 @@ void main() {
     // A float16 window with scene highlights (enc) has its scene fitted to the display and its UI at the UI's brightness instead.
     vec2 suv = pc.scn.xy + local * pc.scn.zw;
     if (enc && mode >= 2 && pat == 0) {
-        rgb = show_scene_and_ui(rgb, textureLod(u_final, suv, 0.0), textureLod(u_scene, suv, 0.0), adjust);
+        vec3 beyond;
+        rgb = show_scene_and_ui(rgb, textureLod(u_final, suv, 0.0), textureLod(u_scene, suv, 0.0), adjust, beyond);
         if (deband) rgb = add_noise(rgb);
+        rgb += beyond;   // after the noise, which works on codes from 0 to 1
     } else if (pat == 0 && mode >= 2 && (pc.src.w > 1.001 || abs(pc.ui.x - 1.0) > 0.001)) {
         rgb = max(rgb, vec3(0.0));
         float gain = 1.0;
@@ -259,10 +267,7 @@ void main() {
         if (adjust) outc = clamp(picture(outc), 0.0, 1.0);
     } else if (mode == 2) {
         // scene-linear BT.709 with 1.0 = paper white -> BT.2020 -> nits, limited to the peak, then PQ
-        vec3 r2020 = vec3(dot(vec3(0.6274, 0.3293, 0.0433), rgb),
-                          dot(vec3(0.0691, 0.9195, 0.0114), rgb),
-                          dot(vec3(0.0164, 0.0880, 0.8956), rgb));
-        vec3 nits = clamp(min(r2020 * pc.p.y, vec3(pc.p.z)), 0.0, 10000.0);
+        vec3 nits = clamp(min(TO_2020 * rgb * pc.p.y, vec3(pc.p.z)), 0.0, 10000.0);
         outc = pq_encode(nits);
     } else if (mode == 3) {
         // scRGB: 1.0 = 80 nits. The fitted light is within the peak in BT.2020, where a saturated BT.709 channel is above it
@@ -456,20 +461,149 @@ void main() {
 }
 """
 
-GLOW_LIMIT_FRAG = """#version 460
+EFFECT_COMMON = """#version 460
 #extension GL_EXT_samplerless_texture_functions : require
-// Multiplied onto the scene: 1 where the materials' own glow is at or under white, less above, so that it ends below twice white.
-layout(set = 0, binding = 0) uniform texture2D u_glow;    // the glow alone, the size of the scene
-layout(set = 0, binding = 1) uniform texture2D u_white;   // 1x1: the scene value the tone map shows as white
-layout(location = 0) in vec2 v_dst;
-layout(location = 0) out vec4 o_scale;
+layout(set = 0, binding = 0) uniform texture2D u_before;   // the scene before the effects, the size of the scene
+layout(set = 0, binding = 1) uniform texture2D u_white;    // 1x1: the scene value the tone map shows as white
+layout(set = 0, binding = 2) uniform texture2D u_scene;    // the scene now
+layout(set = 0, binding = 3) uniform texture2D u_values;   // light of shaders with a value of their own: x times the value, y as it is
+layout(set = 0, binding = 4) uniform texture2D u_around;   // per block: x effect_level averaged, y the brightest glow
+layout(set = 0, binding = 5) uniform texture2D u_glow;     // the materials' own glow, before the lighting
+layout(set = 0, binding = 6) uniform texture2D u_sharp;    // the scene before depth of field and motion blur
+layout(push_constant) uniform Push {
+    float strength;     // exponent of an effect's brightness above white, 1 = unchanged
+    float has_values;   // 1 = u_values has the scene's size
+    int block;          // texels of u_around in one block (effect_around), pixels of the scene in one (effect_limit)
+} pc;
+
+const vec3 LUMINANCE = vec3(0.2126, 0.7152, 0.0722);
+
+float exposure() { return 1.0 / max(texelFetch(u_white, ivec2(0), 0).r, 1e-6); }
+vec3 light_of(texture2D scene, ivec2 pixel, float scale) { return clamp(texelFetch(scene, pixel, 0).rgb * scale, vec3(0.0), vec3(65504.0)); }
+float effect_level(float added) { return log2(1.0 + added); }
+"""
+
+EFFECT_LEVEL_FRAG = EFFECT_COMMON + """// How bright the effects and the glow are in each block of 8x8 pixels, from every fourth pixel in staggered rows
+layout(location = 0) out vec4 o_level;
 
 void main() {
-    vec3 glow = texelFetch(u_glow, ivec2(gl_FragCoord.xy), 0).rgb / max(texelFetch(u_white, ivec2(0), 0).r, 1e-6);
-    float brightest = min(max(max(glow.r, glow.g), glow.b), 65504.0);
-    if (!(brightest > 1.0)) discard;
-    float over = brightest - 1.0;
-    o_scale = vec4(vec3((1.0 + over / (1.0 + over)) / brightest), 1.0);
+    ivec2 first = ivec2(gl_FragCoord.xy) * 8;
+    ivec2 end = min(first + 8, textureSize(u_scene, 0));
+    float scale = exposure();
+    float sum = 0.0;
+    float count = 0.0;
+    float glow = 0.0;
+    for (int y = first.y; y < end.y; y += 2) {
+        for (int x = first.x + (y / 2) % 2; x < end.x; x += 2) {
+            float whole = dot(light_of(u_scene, ivec2(x, y), scale), LUMINANCE);
+            float before = dot(light_of(u_before, ivec2(x, y), scale), LUMINANCE);
+            vec3 bright = light_of(u_glow, ivec2(x, y), scale);
+            glow = max(glow, max(bright.r, max(bright.g, bright.b)));
+            sum += effect_level(max(whole - before, 0.0));
+            count += 1.0;
+        }
+    }
+    o_level = vec4(sum / max(count, 1.0), glow, 0.0, 0.0);
+}
+"""
+
+EFFECT_AROUND_FRAG = EFFECT_COMMON + """// The same for larger blocks, made of the small ones
+layout(location = 0) out vec4 o_level;
+
+void main() {
+    ivec2 first = ivec2(gl_FragCoord.xy) * pc.block;
+    ivec2 end = min(first + pc.block, textureSize(u_around, 0));
+    float sum = 0.0;
+    float glow = 0.0;
+    for (int y = first.y; y < end.y; ++y) {
+        for (int x = first.x; x < end.x; ++x) {
+            vec2 level = texelFetch(u_around, ivec2(x, y), 0).rg;
+            sum += level.x;
+            glow = max(glow, level.y);
+        }
+    }
+    o_level = vec4(sum / float((end.x - first.x) * (end.y - first.y)), glow, 0.0, 0.0);
+}
+"""
+
+EFFECT_LIMIT_FRAG = EFFECT_COMMON + """// Multiplied onto the scene: lowers glow and what effects added above white. The tone map cuts each channel at white, so its colour stays SDR's.
+// Glow ends below twice white.
+// What is small and stands out from its surroundings (sparks, lightning, blades) gets twice the strength of large effects.
+layout(location = 0) out vec4 o_scale;
+
+vec4 cubic_weights(float t) {
+    vec4 w = vec4((1.0 - t) * (1.0 - t) * (1.0 - t), ((3.0 * t - 6.0) * t) * t + 4.0, ((-3.0 * t + 3.0) * t + 3.0) * t + 1.0, t * t * t);
+    return w / 6.0;
+}
+
+vec2 level_around(ivec2 pixel) {
+    vec2 at = (vec2(pixel) + 0.5) / float(pc.block) - 0.5;
+    ivec2 cell = ivec2(floor(at));
+    vec4 across = cubic_weights(at.x - float(cell.x));
+    vec4 down = cubic_weights(at.y - float(cell.y));
+    ivec2 last = textureSize(u_around, 0) - 1;
+    float sum = 0.0;
+    float glow = 0.0;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            vec2 level = texelFetch(u_around, clamp(cell + ivec2(x, y) - 1, ivec2(0), last), 0).rg;
+            sum += across[x] * down[y] * level.x;
+            glow = max(glow, level.y);
+        }
+    }
+    return vec2(sum, glow);
+}
+
+// The glow that is in a pixel before the effects. XC3 smooths characters with up to 3 pixels to each side by then.
+vec3 glow_before_effects(ivec2 pixel, float scale, vec3 before) {
+    ivec2 last = textureSize(u_glow, 0) - 1;
+    vec3 glow = vec3(0.0);
+    for (int i = -3; i <= 3; ++i) {
+        glow = max(glow, light_of(u_glow, clamp(pixel + ivec2(i, 0), ivec2(0), last), scale));
+        glow = max(glow, light_of(u_glow, clamp(pixel + ivec2(0, i), ivec2(0), last), scale));
+    }
+    return min(glow, before);
+}
+
+vec3 limit_glow(vec3 light, vec3 glow) {
+    vec3 bright = max(min(glow, light), vec3(1.0));
+    return light - (bright - 1.0) * (bright - 1.0) / bright;   // bright becomes 2 - 1 / bright
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    float scale = exposure();
+    vec3 game_light = light_of(u_scene, pixel, scale);
+    bvec3 is_above_white = greaterThan(game_light, vec3(1.0));
+    if (!any(is_above_white)) discard;
+    vec3 before = light_of(u_before, pixel, scale);
+    vec3 glow = glow_before_effects(pixel, scale, before);
+    vec3 spread = max(game_light - light_of(u_sharp, pixel, scale), vec3(0.0));
+    vec2 around = level_around(pixel);
+    vec3 light = limit_glow(game_light, glow + min(spread, vec3(around.y)));
+    float whole = dot(light, LUMINANCE);
+    float kept = dot(min(light, vec3(1.0)), LUMINANCE);
+    float added = whole - dot(limit_glow(before, glow), LUMINANCE);
+    if (added < 1e-3 && light == game_light) discard;   // the sun, the sky: even a factor just under 1 costs them a step in the scene's format
+    added = max(added, 1e-3);
+    float stands_out = smoothstep(0.45, 0.8, 1.0 - around.x / effect_level(added));
+    vec2 own = pc.has_values > 0.5 ? clamp(texelFetch(u_values, pixel, 0).rg * scale, vec2(0.0), vec2(65504.0)) : vec2(0.0);
+    float own_share = min(own.y / added, 1.0);
+    float value = mix(1.0 + stands_out, own.x / max(own.y, 1e-6), own_share);
+    float limited = clamp(pc.strength * value, 0.0, 1.0);   // 1: as bright as the game's light, never brighter
+    float strength = mix(1.0, limited, min(added / whole, 1.0));
+    float ratio = max(whole / kept, 1.0);
+    float part = ratio > 1.0 + 1e-5 ? (pow(ratio, strength) - 1.0) / (ratio - 1.0) : 1.0;
+    o_scale = vec4(mix(vec3(1.0), (1.0 + (light - 1.0) * part) / max(game_light, vec3(1.0)), is_above_white), 1.0);
+}
+"""
+
+NO_LIGHT_FRAG = """#version 460
+// Blended with MAX onto the scene: negative light becomes 0.
+layout(location = 0) out vec4 o_light;
+
+void main() {
+    o_light = vec4(0.0);
 }
 """
 
@@ -478,7 +612,10 @@ SHADERS = [
     ("kOutVert", "out_encode.vert", OUT_VERT),
     ("kOutEncodeFrag", "out_encode.frag", OUT_ENCODE_FRAG),
     ("kOverlayCompositeFrag", "overlay_composite.frag", OVERLAY_COMPOSITE_FRAG),
-    ("kGlowLimitFrag", "glow_limit.frag", GLOW_LIMIT_FRAG),
+    ("kEffectLevelFrag", "effect_level.frag", EFFECT_LEVEL_FRAG),
+    ("kEffectAroundFrag", "effect_around.frag", EFFECT_AROUND_FRAG),
+    ("kEffectLimitFrag", "effect_limit.frag", EFFECT_LIMIT_FRAG),
+    ("kNoLightFrag", "no_light.frag", NO_LIGHT_FRAG),
     ("kFsrEasuComp", "fsr_easu.comp", FSR_EASU_COMP),
     ("kFsrRcasComp", "fsr_rcas.comp", FSR_RCAS_COMP),
 ]
@@ -524,12 +661,16 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 //     offset 112 vec4 hx    x: 1 = the source (and u_scene / u_final) are float with display-encoded values, highlights above 1; in modes 2 and 3 the
 //                           light is then fitted to the peak with the ITU-R BT.2390 roll-off (source 4000 nits, less when its knee would be under paper white, in BT.2020)
 //                           y: 1 = the source was made for a 2.2 power display: modes 2 and 3 decode it with that curve. Else sRGB up to 1, 2.2 above
-//                           w: extra contrast of its highlights before the fit: rgb * 2^(w s^2 / (s + 0.5)), s = log2(largest channel / 0.25) above 0
+//                           w: 1 = the scene's strong colours are moved from the edge of BT.709 toward the edge of P3, at the same luminance (not the UI)
 //   Output: location 0, vec4, alpha always 1. Letterbox bars are (0, 0, 0, 1) in every mode.
 //
-// kGlowLimitFrag: fragment shader of the pass that limits materials that glow far above white (nvn/nvn_glow_limit.cpp). Used with kOutVert,
-//   blended as destination * source.
-//   Descriptors: set 0, binding 0 and 1, SAMPLED_IMAGE, fragment stage: the glow (scene size) and the 1x1 white level.
+// kNoLightFrag: fragment shader of the pass that cuts negative light (nvn/nvn_glow_limit.cpp). Used with kOutVert, no descriptors.
+//
+// kEffectLevelFrag, kEffectAroundFrag, kEffectLimitFrag: fragment shaders of the passes that limit glowing materials and effects above white
+//   (nvn/nvn_glow_limit.cpp). Used with kOutVert; the last one is blended as destination * source.
+//   Descriptors: set 0, bindings 0 to 6, SAMPLED_IMAGE, fragment stage: the scene before the effects, the 1x1 white level, the scene now, the
+//     values of single shaders (any image when has_values is 0), the averages over blocks, the glow, and the scene before it was blurred.
+//   Push constants: 12 bytes, VK_SHADER_STAGE_FRAGMENT_BIT: float strength, float has_values, int block.
 //
 // kOverlayCompositeFrag: fragment shader that draws the ImGui overlay on an HDR swapchain image. Used with kOutVert.
 //   The overlay was rendered into an RGBA8 UNORM image (cleared to 0), so its texels are premultiplied: (rgb * a, a).

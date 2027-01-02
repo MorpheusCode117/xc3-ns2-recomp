@@ -86,6 +86,14 @@ bool spirv_dual_source_output(const std::vector<uint32_t>& in, std::vector<uint3
 // the entry point's interface loses it before SPIR-V 1.4). Built-in outputs (FragDepth, SampleMask) are preserved.
 bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, uint32_t keep_mask = 0);
 
+// A fragment shader whose vec4 outputs at the Locations of `slots` are never below 0 in red, green and blue (NaN becomes 0), for a target kept
+// in a signed format instead of R11G11B10F. Alpha stays. False (out untouched) when the module writes none of them.
+bool spirv_cut_negative_outputs(const std::vector<uint32_t>& in, uint32_t slots, std::vector<uint32_t>& out);
+
+// A fragment shader that also writes the luminance of its output at Location 0 (times its alpha with `uses_alpha`) to a new output at `slot`.
+// False (out untouched) when Location 0 is no vec4 or `slot` is taken.
+bool spirv_add_luminance_output(const std::vector<uint32_t>& in, uint32_t slot, bool uses_alpha, std::vector<uint32_t>& out);
+
 // spirv_add_early_fragment_tests: a fragment shader that writes a storage image gets EarlyFragmentTests, so the depth / stencil test
 // runs before it - the console's order. Without it a driver may run the shader for fragments the test rejects, and their image writes
 // land while their colour does not (HANDOVER 42.21).

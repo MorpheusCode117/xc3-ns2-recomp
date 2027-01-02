@@ -254,7 +254,7 @@ void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_f
     pc.hx[0] = p.src_encoded ? 1.0f : 0.0f;
     pc.hx[1] = p.src_power_22 ? 1.0f : 0.0f;
     pc.hx[2] = 0.0f;
-    pc.hx[3] = p.highlight_contrast;
+    pc.hx[3] = p.wide_color ? 1.0f : 0.0f;
 
     // the UI split reads the presented picture and its copy before the UI at the source size; with no copy, the picture twice
     const VkImageView fin = p.src;

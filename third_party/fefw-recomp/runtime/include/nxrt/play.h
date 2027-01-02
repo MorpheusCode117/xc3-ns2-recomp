@@ -36,6 +36,7 @@ bool load();
 struct DisplayConfig {
     int width = 1280, height = 720;         // windowed client size
     std::string window_mode = "windowed";   // "windowed" "borderless" "exclusive"
+    int monitor = 0;                        // from 1; 0 = where the system puts the window
     bool vsync = false;
     int fps_cap = 60;                       // 0 = unlimited
     bool keep_aspect = true;

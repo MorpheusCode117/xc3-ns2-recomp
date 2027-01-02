@@ -25,7 +25,6 @@ NXTEST(every_hint_has_both_languages_across_the_range) {
         CHECK(filled(play::hint_contrast(v)));
         CHECK(filled(play::hint_saturation(v)));
         CHECK(filled(play::hint_gamma(v)));
-        CHECK(filled(play::hint_boost(v)));
     }
     for (double v = -0.25; v <= 0.25; v += 0.01) {
         CHECK(filled(play::hint_black(v)));
@@ -61,8 +60,6 @@ NXTEST(verdicts_follow_the_value) {
     CHECK(tag_is(play::hint_paper_white(0), "203 nits"));
     CHECK(tag_is(play::hint_paper_white(200), "typical"));
     CHECK(tag_is(play::hint_paper_white(100), "dark room"));
-    CHECK(tag_is(play::hint_boost(0.0), "like Accurate"));
-    CHECK(tag_is(play::hint_boost(0.4), "gentle"));
     CHECK(tag_is(play::hint_ui_white(0, 200), "from Windows"));
     CHECK(tag_is(play::hint_ui_white(120, 200), "dimmer than the game"));
     CHECK(tag_is(play::hint_ui_white(300, 200), "brighter than the game"));

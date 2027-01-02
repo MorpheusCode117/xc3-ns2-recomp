@@ -257,6 +257,7 @@ struct ViewRequest {
     VkComponentMapping swizzle = {};                  // identity when all IDENTITY
     bool depth_aspect = true;                         // depth/stencil images: sample depth (true) or stencil (false)
     uint8_t component = 0;                            // the shader's sampled type: 0 unknown, 1 float, 2 sint, 3 uint (raw-bit aliases of 32-bit formats)
+    bool is_storage = false;                          // for a storage image: Vulkan allows no swizzle there
 };
 // Creates the VkImage if needed and returns it (null when the format cannot be created: logged once; callers then bind
 // the dummy). Does not upload.
@@ -287,7 +288,8 @@ float tex_scale_wanted(Texture* t);
 // Remakes the image at scale `to`, content blitted over (a render target made unscaled, storage use, a pass mixing scales). Going to 1 is
 // for good. No render pass open.
 bool tex_rescale(Texture* t, Frame& f, float to, const char* why);
-// Remakes an 8-bit RGBA UNORM render target as float16 (content blitted over), so it keeps HDR highlights above 1. No render pass open.
+// Remakes an 8-bit RGBA UNORM or an R11G11B10F render target as float16 (content blitted over), so it keeps HDR highlights above 1 or finer
+// steps. No render pass open.
 bool tex_promote_float(Texture* t, Frame& f, const char* why);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.

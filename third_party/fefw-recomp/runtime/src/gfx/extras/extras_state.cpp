@@ -60,7 +60,15 @@ Settings settings_from_config() {
     s.hdr.ui_white_nits = std::clamp(config_get_double("hdr", "ui_white_nits", 0.0), 0.0, 500.0);
     if (s.hdr.ui_white_nits != 0 && s.hdr.ui_white_nits < 80) s.hdr.ui_white_nits = 80;
     s.hdr.deband = config_get_bool("hdr", "deband", true);
-    s.hdr.style = lower(config_get_str("hdr", "style", "accurate")) == "vivid" ? HdrStyle::Vivid : HdrStyle::Accurate;
+    const std::string hl = lower(config_get_str("hdr", "style", "accurate"));
+    s.hdr.style = hl == "vivid" ? HdrStyle::Vivid : HdrStyle::Accurate;
+    if (s.hdr.style == HdrStyle::Accurate && hl != "accurate") NXLOG_W("hdr", "[hdr] style = %s is not accurate or vivid: accurate is used", hl.c_str());
+    s.hdr.highlight_strength = std::clamp(config_get_double("hdr", "highlight_strength", 0.6), 0.0, 1.0);
+    s.hdr.effect_brightness = std::clamp(config_get_double("hdr", "effect_brightness", 1.0), 0.0, 2.0);
+    const std::string precision = lower(config_get_str("hdr", "scene_precision", "limited"));
+    s.hdr.scene_precision = precision == "full" ? ScenePrecision::Full : ScenePrecision::Limited;
+    if (s.hdr.scene_precision == ScenePrecision::Limited && precision != "limited")
+        NXLOG_W("hdr", "[hdr] scene_precision = %s is not limited or full: limited is used", precision.c_str());
 
     const std::string um = lower(config_get_str("upscale", "mode", "off"));
     s.upscale.mode = um == "fsr1" || um == "spatial" ? UpscaleMode::Fsr1 : um == "fsr3" ? UpscaleMode::Fsr3 : um == "dlss" ? UpscaleMode::Dlss : um == "xess" ? UpscaleMode::Xess : um == "nis" ? UpscaleMode::Nis : um == "dlaa" ? UpscaleMode::Dlaa : UpscaleMode::Off;

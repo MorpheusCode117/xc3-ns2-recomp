@@ -27,6 +27,7 @@
 #include "nxrt/log.h"
 #include "nvn_enums.h"
 #include "nvn_format.h"
+#include "nvn_glow_limit.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_pipeline_store.h"
 #include "nvn_spirv_patch.h"
@@ -649,6 +650,16 @@ bool early_fragment_tests_active() {
     return on;
 }
 
+// XC3's tone map in HDR reads the strength of its highlights as a push constant (extras/hdr_tonemap_patch.h). The bindings rule most shaders out
+// before their words are read.
+static bool reads_highlight_strength(const ShaderInfo* fs) {
+    if (!fs || !extras::hdr_scene_active() || fs->refl.fragment_outputs().size() != 1) return false;
+    const auto is_volume = [](const DescriptorBinding& b) { return b.image.dim == 2 && b.image.sampled == 1; };
+    const auto volumes = std::count_if(fs->refl.bindings.begin(), fs->refl.bindings.end(), is_volume);
+    if (volumes < 1 || volumes > 2) return false;
+    return extras::hdr_is_tonemap(fs->hash, [fs] { return spirv_of(*fs); });
+}
+
 uint64_t prog_layout_gen() { return g_layout_gen.load(std::memory_order_relaxed); }
 
 const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
@@ -784,6 +795,10 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
             pcr.stageFlags |= stage_bit(stages[st]->stage);
             pcr.size = std::max(pcr.size, stages[st]->push_bytes);
         }
+    if (reads_highlight_strength(stages[1])) {
+        pcr.stageFlags |= VK_SHADER_STAGE_FRAGMENT_BIT;
+        pcr.size = std::max<uint32_t>(pcr.size, sizeof(float));
+    }
     if (pcr.size) {
         const uint32_t w[2] = {pcr.stageFlags, pcr.size};
         sig.append("P", 1);
@@ -945,7 +960,10 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     // the HDR scene shown as SDR: the game's own tone map, with the SDR deband
     const bool sdr_deband = key.sdr_tone_map && extras::sdr_deband_on() && fs->spirv_words <= 65536;
 
-    if (!want_prune && !want_uint_smp && !sdr_deband) {
+    const bool want_cut = key.cut_negative != 0 && !key.no_out && !want_int_out;
+    const bool writes_effect_value = key.color_format[kEffectValueSlot] == kEffectValueFormat;
+
+    if (!want_prune && !want_uint_smp && !sdr_deband && !want_cut && !writes_effect_value) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -960,6 +978,9 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
                            (sdr_deband ? 16u : 0u);
     if (flags) id.push_back(0x30000000u | flags);
     if (want_prune) id.push_back(0x50000000u | keep_mask);
+    if (want_cut) id.push_back(0x60000000u | key.cut_negative);
+    const bool mixes_by_alpha = key.blend_src_rgb[0] == VK_BLEND_FACTOR_SRC_ALPHA;
+    if (writes_effect_value) id.push_back(0x70000000u | (mixes_by_alpha ? 1u : 0u));
     if (want_uint_smp) {
         for (uint32_t i = 0; i < 64 && i < fs->refl.bindings.size(); ++i) {
             if (!((key.uint_samplers >> i) & 1ull)) continue;
@@ -987,6 +1008,12 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         if (spirv_dual_source_output(cur, tmp)) { cur = std::move(tmp); changed = true; }
     } else if ((extras::tonemap_variant_wanted() && !key.sdr_tone_map && fs->spirv_words <= 65536) || sdr_deband) {
         if (extras::hdr_tonemap_variant(cur, fs->hash, tmp, key.sdr_tone_map != 0)) { cur = std::move(tmp); changed = true; }
+    }
+    if (want_cut) {
+        if (spirv_cut_negative_outputs(cur, key.cut_negative, tmp)) { cur = std::move(tmp); changed = true; }
+    }
+    if (writes_effect_value) {
+        if (spirv_add_luminance_output(cur, kEffectValueSlot, mixes_by_alpha, tmp)) { cur = std::move(tmp); changed = true; }
     }
     if (!slots.empty()) {
         if (spirv_uint_samplers(cur, slots, tmp)) { cur = std::move(tmp); changed = true; }

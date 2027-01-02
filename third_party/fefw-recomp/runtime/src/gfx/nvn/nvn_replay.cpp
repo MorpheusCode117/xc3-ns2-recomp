@@ -146,6 +146,7 @@ struct Pass {
     bool depth_general = false; // ... and the pass also writes its stencil: GENERAL, the only layout that is both (see depth_pass_layout)
     uint32_t color_general = 0; // bit i: colour attachment i is also a storage image of the draw, so it has to be GENERAL
     uint32_t color_feedback = 0; // bit i: colour attachment i is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (sampled in-place, zero copy)
+    bool has_effect_values = false;   // effects_value_target is attached at kEffectValueSlot
     uint32_t samples = 1;
     float scale = 1.0f;         // resolution scale of the attachments ([gfx] render_scale): viewports and scissors are multiplied by it
 };
@@ -1171,6 +1172,12 @@ bool same_image(Texture* a, Texture* b) { return a == b || (a && b && a->gpu && 
 // without one.
 bool g_vp_centered = false;
 
+// The colour targets of the open pass that a subtracting draw may have left below 0 (cut_negative_light)
+uint32_t g_subtracted_slots = 0;
+// The value of its own the draw's fragment shader has as an effect in HDR (extras::hdr_effect_value)
+float g_effect_value = extras::kNoEffectValue;
+bool g_pipe_writes_value = false;
+
 void split_maybe();   // [nvn] split_draws, defined after end_pass
 
 bool end_pass(bool to_pass = false) {
@@ -1199,6 +1206,14 @@ bool end_pass(bool to_pass = false) {
         std::snprintf(vb, sizeof vb, "gv:%s", b);
         ft::mark(vb, static_cast<uint32_t>(std::min<uint64_t>(g_pass_verts, 0xffffffffull)));
     }
+    if (g_subtracted_slots) {
+        wait_for_all_writes();
+        for (uint32_t i = 0; i < P.ncolor; ++i)
+            if (g_subtracted_slots >> i & 1u) cut_negative_light(*F, P.color[i].tex);
+        g_subtracted_slots = 0;
+        g_pass_unsafe = true;
+    }
+    if (P.has_effect_values) g_pass_unsafe = true;
     bool barrier_emitted = false;
     if (to_pass && g_tracked && !g_pass_unsafe) {
         auto remember = [](const Target& part, VkImageLayout l) {
@@ -1318,6 +1333,27 @@ bool targets_match() {
     return P.depth == make_target(S.depth_tex.get(), S.depth_view, S.depth_has_view);
 }
 
+// [hdr] scene_precision = full: a target with the scene's light (R11G11B10F) gets 16 bits a colour. Not one the game's CPU reads.
+bool wants_full_precision(const Texture& t) {
+    const bool is_scene_light = extras::hdr_scene_in_full_precision() && t.fmt && t.fmt->vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    if (!is_scene_light) return false;
+    const bool is_single_texel = t.b.width == 1 && t.b.height == 1;
+    return !is_single_texel && !texture_is_cpu_readable_rt(t);
+}
+
+// The targets with the scene's light in 16 bits that this draw blends with `equation`
+uint32_t find_slots_blended_with(int equation) {
+    if (!extras::hdr_scene_in_full_precision()) return 0;
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < S.ncolor; ++i) {
+        const bool is_blended = S.color.blend_enable_mask >> i & 1u;
+        if (!is_blended || S.blend[i].eq_rgb != equation || !S.color_tex[i]) continue;
+        const bool is_kept_finer = wants_full_precision(*S.color_tex[i]) && tex_vk_format(S.color_tex[i].get()) == VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (is_kept_finer) slots |= 1u << i;
+    }
+    return slots;
+}
+
 // The current render targets get their images (scaled when they qualify, tex_gpu_attachment). With `fix` (no pass open), as Ryujinx does
 // when it binds render targets: a target whose image was made unscaled (first used another way) is scaled now, and the targets of one
 // pass are brought to one scale (the lowest when one of them cannot be scaled). Returns the scale of the targets.
@@ -1333,6 +1369,7 @@ float attach_targets(bool fix) {
             const float want = tex_scale_wanted(ts[i]);
             if (want != tex_scale(ts[i])) tex_rescale(ts[i], *F, want, "used as a render target");
             if (ts[i]->is_display && extras::hdr_highlights_kept()) tex_promote_float(ts[i], *F, "the window");   // the game's highlights above 1
+            if (wants_full_precision(*ts[i])) tex_promote_float(ts[i], *F, "full scene precision");
         }
         const float sc = tex_scale(ts[i]);
         lo = lo == 0.0f ? sc : std::min(lo, sc);
@@ -1474,12 +1511,14 @@ void flush_rt_cpu_readback() {
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
 bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general = false, uint32_t color_general = 0, uint32_t color_feedback = 0) {
     const bool want_int_out = int_outputs_wanted();
-    if (P.open && P.targets_clean && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
+    const bool wants_effect_values = g_effect_value != extras::kNoEffectValue && S.ncolor && effects_are_drawn_into(S.color_tex[0].get());
+    const bool has_wanted_values = !wants_effect_values || P.has_effect_values;
+    if (P.open && P.targets_clean && has_wanted_values && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
         P.color_general == color_general && (P.color_feedback & color_feedback) == color_feedback &&
         (!writes || S.ncolor || S.depth_tex))
         return true;
     const VkExtent2D bare = writes && !S.ncolor && !S.depth_tex ? viewport_extent() : VkExtent2D{0, 0};
-    const bool matched = P.open && targets_match();
+    const bool matched = P.open && has_wanted_values && targets_match();
     if (matched && P.depth_ro == depth_ro && P.depth_general == depth_general && P.color_general == color_general &&
         (P.color_feedback & color_feedback) == color_feedback &&
         bare.width <= P.extent.width && bare.height <= P.extent.height) {
@@ -1619,6 +1658,17 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         if (colors[i].imageView) last = i + 1;
     ri.colorAttachmentCount = S.ncolor;
     ri.pColorAttachments = colors;
+    if (wants_effect_values) {
+        bool is_empty = false;
+        for (uint32_t i = S.ncolor; i <= kEffectValueSlot; ++i) colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        VkRenderingAttachmentInfo& values = colors[kEffectValueSlot];
+        values.imageView = effects_value_target(*F, S.color_tex[0].get(), is_empty);
+        values.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        values.loadOp = is_empty ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        values.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        P.has_effect_values = values.imageView != VK_NULL_HANDLE;
+        if (P.has_effect_values) ri.colorAttachmentCount = kEffectValueSlot + 1;
+    }
     if (have_depth) {
         ri.pDepthAttachment = &depth;
         if (P.has_stencil) ri.pStencilAttachment = &stencil;
@@ -3889,6 +3939,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             if (b.nvn.source == NvnSource::OrderedTarget) {
                 ViewRequest whole;
                 whole.level_count = whole.layer_count = 1;
+                whole.is_storage = true;
                 ii.imageView = tex_sampled_view(g_ordered_targets[b.nvn.index], whole);
                 if (use_tpl) {
                     tpl_slots[tpl_idx++].img = ii;
@@ -3923,6 +3974,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             if (r.tex && tex_gpu(r.tex) && tex_has_storage(r.tex)) {
                 ViewRequest q = make_request(b, r);
                 q.swizzle = {};
+                q.is_storage = true;
                 if (shader_fmt != VK_FORMAT_UNDEFINED) q.format = shader_fmt;
                 q.format = tex_storage_format(r.tex, q.format);
                 ii.imageView = tex_sampled_view(r.tex, q);
@@ -4359,6 +4411,28 @@ void record_scene_share(GraphicsKey& key) {
     key.write_mask[0] |= 8;
 }
 
+// The effect's light goes to one more target, times its value and as it is (the blend constants, set_dynamic_state)
+void add_effect_value_target(GraphicsKey& key) {
+    const auto reads_constants = [](uint8_t factor) { return factor >= VK_BLEND_FACTOR_CONSTANT_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; };
+    for (uint32_t i = 0; i < P.ncolor; ++i) {
+        const bool needs_constants = key.blend_enable[i] && (reads_constants(key.blend_src_rgb[i]) || reads_constants(key.blend_dst_rgb[i]) ||
+                                                             reads_constants(key.blend_src_a[i]) || reads_constants(key.blend_dst_a[i]));
+        if (needs_constants) return;
+    }
+    const bool adds_light = key.blend_src_rgb[0] == VK_BLEND_FACTOR_ONE || key.blend_src_rgb[0] == VK_BLEND_FACTOR_SRC_ALPHA;
+    const bool is_sum = key.blend_enable[0] && key.blend_op_rgb[0] == VK_BLEND_OP_ADD;
+    if (!adds_light || !is_sum || key.dual_src) return;
+    key.color_count = kEffectValueSlot + 1;
+    key.color_format[kEffectValueSlot] = kEffectValueFormat;
+    key.blend_enable[kEffectValueSlot] = 1;
+    key.blend_src_rgb[kEffectValueSlot] = VK_BLEND_FACTOR_CONSTANT_COLOR;
+    key.blend_dst_rgb[kEffectValueSlot] = VK_BLEND_FACTOR_ONE;
+    key.blend_src_a[kEffectValueSlot] = VK_BLEND_FACTOR_ZERO;
+    key.blend_dst_a[kEffectValueSlot] = VK_BLEND_FACTOR_ONE;
+    key.blend_op_rgb[kEffectValueSlot] = key.blend_op_a[kEffectValueSlot] = VK_BLEND_OP_ADD;
+    key.write_mask[kEffectValueSlot] = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+}
+
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     std::memset(&key, 0, sizeof key);
     key.stage[0] = S.stage[kVertex];
@@ -4460,6 +4534,8 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.blend_op_a[i] = b.eq_a ? vk_blend_op(b.eq_a) : VK_BLEND_OP_ADD;
         key.write_mask[i] = S.chmask.mask[i] & 0xf;
         if (P.color_fmt[i] == VK_FORMAT_UNDEFINED) key.write_mask[i] = 0;
+        const bool is_kept_finer = P.color_fmt[i] == VK_FORMAT_R16G16B16A16_SFLOAT && i < S.ncolor && S.color_tex[i] && wants_full_precision(*S.color_tex[i]);
+        if (is_kept_finer) key.cut_negative |= static_cast<uint8_t>(1u << i);
         auto uses_src1 = [](VkBlendFactor f) {
             return f == VK_BLEND_FACTOR_SRC1_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR || f == VK_BLEND_FACTOR_SRC1_ALPHA ||
                    f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
@@ -4523,7 +4599,9 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.stage[1] = nullptr;
         key.uint_samplers = 0;
         key.sdr_tone_map = 0;
+        key.cut_negative = 0;
     }
+    if (P.has_effect_values && g_effect_value != extras::kNoEffectValue) add_effect_value_target(key);
     clear_unused_blends(key);
     return true;
 }
@@ -4891,12 +4969,13 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
             }
         }
     }
-    if (dirty & kDynBlend) {
-        if (!g_bound_dyn.blend_valid || std::memcmp(g_bound_dyn.blend_color, S.blend_color, sizeof(S.blend_color)) != 0) {
-            vkCmdSetBlendConstants(cb, S.blend_color);
-            std::memcpy(g_bound_dyn.blend_color, S.blend_color, sizeof(S.blend_color));
-            g_bound_dyn.blend_valid = true;
-        }
+    const float value_constants[4] = {g_effect_value, 1.0f, 0.0f, 0.0f};
+    const float* const blend_constants = g_pipe_writes_value ? value_constants : S.blend_color;
+    const bool has_blend_constants = g_bound_dyn.blend_valid && std::memcmp(g_bound_dyn.blend_color, blend_constants, sizeof value_constants) == 0;
+    if (!has_blend_constants) {
+        vkCmdSetBlendConstants(cb, blend_constants);
+        std::memcpy(g_bound_dyn.blend_color, blend_constants, sizeof value_constants);
+        g_bound_dyn.blend_valid = true;
     }
 }
 
@@ -5360,6 +5439,48 @@ void keep_white_level(const ProgLayout& pl) {
     }
 }
 
+void limit_scene(Texture* scene) {
+    end_pass();
+    scene_limit(*F, scene, extras::hdr_effect_strength());
+    wait_for_all_writes();
+    g_dirty = kAllDirty;
+}
+
+// A scene without the draw that adds the bloom is limited at the tone map
+void limit_scene_read_by(const ProgLayout& pl) {
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
+        Texture* t = resolve_texture(d).tex;
+        if (scene_is_unlimited(t)) return limit_scene(t);
+    }
+}
+
+// A draw into the HDR scene after its lighting (nvn_glow_limit.h)
+void prepare_effect_draw() {
+    const auto blurs = [](const std::string& hash) { return hash == "bc83bb2dd682b0b8" || hash == "0fae0e3f73c213f1"; };   // motion blur, depth of field
+    const auto adds_bloom = [](const std::string& hash) { return hash == "8032e8a80e362859" || hash == "8500dd062a8b7d5f"; };   // the second one adds another picture too
+    Texture* const scene = S.color_tex[0].get();
+    const bool is_blended = (S.color.blend_enable_mask & 1u) != 0;
+    const bool overwrites_all = S.ncolor == 1 && !is_blended && !S.ds.depth_test;
+    if (effects_start_with(scene, overwrites_all, S.ds.depth_test)) {
+        end_pass();
+        effects_keep_scene(*F, scene);
+        g_dirty = kAllDirty;
+    }
+    const ShaderInfo* const shader = S.stage[kFragment];
+    if (!shader || !scene_is_unlimited(scene)) return;
+    if (adds_bloom(shader->hash)) return limit_scene(scene);
+    if (blurs(shader->hash)) {
+        end_pass();
+        scene_keep_sharp(*F, scene);
+        g_dirty = kAllDirty;
+        return;
+    }
+    if (!effects_are_drawn_into(scene)) return;
+    const bool can_have_value = is_blended && S.ncolor <= kEffectValueSlot && device().features().dynamic_rendering_unused_attachments;
+    if (can_have_value) g_effect_value = extras::hdr_effect_value(shader->hash);
+}
+
 // The game's tone map: its target becomes float16 too, as the steps of R11G11B10F (6 bits, 5 for blue) would show as bands in HDR.
 void prepare_graded_scene(const ProgLayout& pl) {
     const bool is_plain_pass = S.ncolor == 1 && (S.color.blend_enable_mask & 1u) == 0 && S.stage[kFragment];
@@ -5371,6 +5492,7 @@ void prepare_graded_scene(const ProgLayout& pl) {
     if (!is_tone_map) return;
     hudless_note_graded_scene();
     if (extras::hdr_shown_as_sdr()) return;
+    limit_scene_read_by(pl);
     keep_white_level(pl);
     if (!is_narrow) return;
     end_pass();
@@ -5746,11 +5868,15 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         rs_mark(kRsPrepUpscale);
     }
     rs_mark(kRsPrep);
-    if (S.ncolor && glow_is_ready(S.color_tex[0].get()) && extras::hdr_highlights_kept() && !extras::hdr_shown_as_sdr()) {
+    const bool is_hdr_draw = S.ncolor && extras::hdr_highlights_kept() && !extras::hdr_shown_as_sdr();
+    if (is_hdr_draw && glow_is_ready(S.color_tex[0].get())) {
         end_pass();
-        glow_limit(*F, S.color_tex[0].get());
+        glow_keep(*F, S.color_tex[0].get());
+        wait_for_all_writes();
         g_dirty = kAllDirty;
     }
+    g_effect_value = extras::kNoEffectValue;
+    if (is_hdr_draw) prepare_effect_draw();
     if (S.ncolor && hudless_candidate(S.color_tex[0].get(), (S.color.blend_enable_mask & 1u) != 0)) {   // the scene before the UI (nvn_hudless.h)
         end_pass();
         hudless_capture(*F, S.color_tex[0].get());
@@ -5758,6 +5884,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     const bool writes_memory = g_prog_writes || g_xfb_active;
     if (writes_memory && g_owes_barrier) end_pass();
+    const uint32_t lowered_slots = find_slots_blended_with(NVN_BLEND_EQUATION_REVERSE_SUB);
+    const uint32_t inverted_slots = find_slots_blended_with(NVN_BLEND_EQUATION_SUB);
+    const bool needs_cut_first = g_subtracted_slots & ~lowered_slots;       // several draws in a row that lower a target end at the same 0
+    if (needs_cut_first) end_pass();
     if (g_fb_seen || (g_dirty & (kDesc | kPipe))) feedback_prepare(*pl);
     if (!g_fb_valid.empty()) {
         for (uint32_t i = 0; i < S.ncolor; ++i) {
@@ -5786,6 +5916,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         return false;
     }
     if (writes_memory) g_pass_unsafe = true;
+    g_subtracted_slots |= lowered_slots | inverted_slots;
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
     if (g_draw_uint_samplers != (g_pipe_key_valid ? g_pipe_key.uint_samplers : 0ull)) g_dirty |= kPipe;
@@ -5795,6 +5926,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
         { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, g_is_ordered_draw ? nullptr : draw_may_defer); }   // an ordered draw always has the game's own way to fall back on
+        g_pipe_writes_value = g_pipe && key.color_format[kEffectValueSlot] == kEffectValueFormat;
+        const bool is_value_late = !g_pipe && key.color_format[kEffectValueSlot] == kEffectValueFormat;
+        if (is_value_late) {   // its pipeline is still being made: the game's own draws meanwhile
+            const float value = std::exchange(g_effect_value, extras::kNoEffectValue);
+            build_key(key, topo);
+            g_effect_value = value;
+            g_pipe = graphics_pipeline(key, *pl, draw_may_defer);
+        }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -6096,6 +6235,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (rs_on()) {   // census of draws the scissor leaves no pixels for: scissor_rect already clamps to the pass extent
         const VkRect2D sc = S.nsc ? scissor_rect(S.sc[0]) : VkRect2D{{0, 0}, P.extent};
         if (sc.extent.width == 0 || sc.extent.height == 0) ++g_rs.culled;
+    }
+    if (pl->push_stages & VK_SHADER_STAGE_FRAGMENT_BIT) {   // XC3's tone map in HDR (extras/hdr_tonemap_patch.h)
+        const float highlight_strength = static_cast<float>(extras::settings().hdr.highlight_strength);
+        vkCmdPushConstants(F->cb, pl->layout, pl->push_stages, 0, sizeof highlight_strength, &highlight_strength);
     }
     if (pl->push_bytes && g_gen_tcs) {
         // the pass-through control shader's tessellation levels (NVN's fixed SetInner/OuterTessellationLevels), every draw: cheap, and
@@ -7084,7 +7227,8 @@ bool is_plain_target(uint32_t attachment, const TexResolved& read) {
     const bool has_plain_view = !read.has_view || (!read.view.has_swizzle && (!read.view.has_format || format_info(read.view.format) == target.fmt));
     const bool is_attached_plainly = !S.color_has_view[attachment] || !S.color_view[attachment].has_format || format_info(S.color_view[attachment].format) == target.fmt;
     const bool is_fully_written = (S.chmask.mask[attachment] & 0xfu) == 0xfu;
-    return is_single_image && has_plain_view && is_attached_plainly && is_fully_written && target.fmt && !target.fmt->srgb;
+    const bool has_game_format = !wants_full_precision(target);   // the copy would get negative light and an alpha the game's format has not
+    return is_single_image && has_plain_view && is_attached_plainly && is_fully_written && has_game_format && target.fmt && !target.fmt->srgb;
 }
 
 // The textures the fragment shader samples that are colour targets of this draw. Empty as well when one of them can't be ordered.
@@ -8274,6 +8418,11 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         }
     }
     if (!t || !tex_gpu(t)) return;
+    const bool is_kept_finer = tex_vk_format(t) == VK_FORMAT_R16G16B16A16_SFLOAT && t->fmt && t->fmt->bytes != 8;
+    if (is_kept_finer) {
+        log_once("copy-buf-tex-finer", "a copy between a buffer and a texture kept in 16 bits a colour is skipped: the buffer has the game's format");
+        return;
+    }
     end_pass();
     if (tex_scale(t) != 1.0f) {
         static int logged = 0;

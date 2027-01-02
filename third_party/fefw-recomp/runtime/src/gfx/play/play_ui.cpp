@@ -176,6 +176,8 @@ constexpr extras::HdrPattern kHdrPatternKinds[] = {extras::HdrPattern::None, ext
 constexpr const char* kHdrFmtZh[] = {"自动", "HDR10", "scRGB"};
 constexpr const char* kHdrStyleZh[] = {"准确", "鲜艳"};
 constexpr const char* kHdrStyleEn[] = {"Accurate", "Vivid"};
+constexpr const char* kScenePrecisionZh[] = {"有限", "完全"};
+constexpr const char* kScenePrecisionEn[] = {"Limited", "Full"};
 constexpr const char* kHdrFmtEn[] = {"Auto", "HDR10", "scRGB"};
 
 constexpr const char* kLatencyZh[] = {"关闭", "自动", "开启", "增强 (Boost)"};
@@ -356,6 +358,8 @@ void sanitize(Settings& s) {
     h.paper_white_nits = h.paper_white_nits <= 0 ? 0 : std::clamp(h.paper_white_nits, 80.0, 500.0);
     h.highlight_boost = std::clamp(h.highlight_boost, 0.0, 2.0);
     h.ui_white_nits = h.ui_white_nits <= 0 ? 0 : std::clamp(h.ui_white_nits, 80.0, 500.0);
+    h.highlight_strength = std::clamp(h.highlight_strength, 0.0, 1.0);
+    h.effect_brightness = std::clamp(h.effect_brightness, 0.0, 2.0);
     s.extras.upscale.sharpness = std::clamp(s.extras.upscale.sharpness, 0.0, 1.0);
     s.extras.picture = extras::picture_clamped(s.extras.picture);
     s.audio.volume = std::clamp(s.audio.volume, 0.0, 1.0);
@@ -1382,11 +1386,34 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     int hstyle = static_cast<int>(hdr.style);
     if (card_choice("hdr_style", "HDR 风格", "HDR style",
-                    "「准确」保留游戏原本的画面，只加上游戏里真实存在的高光亮度。「鲜艳」在此基础上让天空、光芒和特效更亮。\n\n想看到美术设计的原貌就选「准确」；想要更亮的画面就选「鲜艳」，再用「HDR 高光增强」调整。",
-                    "Accurate keeps the game's own picture and adds only the brightness its highlights really have. Vivid makes skies, glows and effects brighter on top of that.\n\n"
-                    "Choose Accurate to see the game as its artists made it. Choose Vivid for a brighter look, then adjust it with HDR highlight boost.",
+                    "「准确」的颜色与 SDR 相同，只让高光更亮。「鲜艳」在此基础上让浓烈的颜色用上显示器更宽的色域。\n\n想看到美术设计的原貌就选「准确」；想要更浓郁的红、黄、绿色就选「鲜艳」。游戏的菜单和 HUD 在两种风格下颜色相同。",
+                    "Accurate shows the same colors as SDR, with brighter highlights. Vivid does the same, but strong colors use the wider range of your display.\n\n"
+                    "Choose Accurate to see the game as its artists made it. Choose Vivid for richer reds, yellows and greens. The game's menus and HUD have the same colors in both.",
                     &hstyle, kHdrStyleZh, kHdrStyleEn, 2, false, true)) {
         hdr.style = static_cast<extras::HdrStyle>(hstyle);
+        mark(p);
+    }
+    if (card_slider_f("hdr_strength", "HDR 高光强度", "HDR highlight strength",
+                      "灯光、火焰和特效比普通白色亮多少。0.00 与 SDR 一样亮，1.00 使用游戏里光线的全部亮度。\n\n调高会让高光更耀眼；如果特效太刺眼，就调低。",
+                      "How much brighter than normal white lights, fire and effects get. 0.00 is as bright as SDR, 1.00 uses the full brightness of the game's light.\n\n"
+                      "Raise it for more dazzling highlights. Lower it if effects are too bright for you.",
+                      &hdr.highlight_strength, 0.0, 1.0, 0.05, "%.2f", false, true, hint_tag(hint_highlight_strength(hdr.highlight_strength)))) {
+        mark(p);
+    }
+    if (card_slider_f("hdr_effects", "HDR 特效亮度", "HDR effect brightness",
+                      "攻击、火花和魔法等特效比普通白色亮多少。1.00 是推荐的亮度，0.00 与 SDR 一样亮。太阳、天空和灯光不受影响。\n\n如果战斗画面太刺眼，就调低。",
+                      "How much brighter than normal white attacks, sparks and magic get. 1.00 is the recommended brightness, 0.00 is as bright as SDR. The sun, the sky and lamps stay as they are.\n\n"
+                      "Lower it if fights are too bright for you.",
+                      &hdr.effect_brightness, 0.0, 2.0, 0.05, "%.2f", false, true, hint_tag(hint_effect_brightness(hdr.effect_brightness)))) {
+        mark(p);
+    }
+    int precision = static_cast<int>(hdr.scene_precision);
+    if (card_choice("hdr_precision", "HDR 场景精度", "HDR scene precision",
+                    "「有限」使用游戏原本的 10 到 11 位颜色。「完全」使用 16 位，让天空、雾气和暗处的渐变更平滑，但会占用更多显存，并且下次启动时会重新准备着色器。\n\n显存充足时可选「完全」。",
+                    "Limited uses the game's own 10 to 11 bits per color. Full uses 16 bits, for smoother gradients in skies, fog and dark places. It needs more video memory, and the next start prepares the shaders again.\n\n"
+                    "Choose Full if your graphics card has memory to spare.",
+                    &precision, kScenePrecisionZh, kScenePrecisionEn, 2, true)) {
+        hdr.scene_precision = static_cast<extras::ScenePrecision>(precision);
         mark(p);
     }
     int hfmt = static_cast<int>(hdr.format);
@@ -1416,14 +1443,6 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                       "Adjust this until white things like clouds and snow look bright and clean, but comfortable to look at.",
                       &paper, 0, 500, 10, "%d nits", false, false, tr("自动", "Auto"), 80, hint_tag(h_paper))) {
         hdr.paper_white_nits = paper;
-        mark(p);
-    }
-    const SliderHint h_boost = hint_boost(hdr.highlight_boost);
-    if (hdr.style == extras::HdrStyle::Vivid && card_slider_f("hdr_boost", "HDR 高光增强", "HDR highlight boost",
-                      "「鲜艳」让明亮部分增亮的幅度，0.00 与「准确」相同。\n\n调高直到太阳和反光闪耀；如果明亮的天空变成一片白，就调低。",
-                      "How much brighter Vivid makes the bright parts of the picture. 0.00 looks like Accurate.\n\n"
-                      "Raise it until the sun and reflections sparkle. Lower it if bright skies turn into plain white.",
-                      &hdr.highlight_boost, 0.0, 2.0, 0.10, "%.2f", false, true, hint_tag(h_boost))) {
         mark(p);
     }
     int ui_white = static_cast<int>(std::lround(hdr.ui_white_nits));

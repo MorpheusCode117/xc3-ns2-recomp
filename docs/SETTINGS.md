@@ -46,6 +46,10 @@ Default controls (`controls.ini`, `[bindings.all]`):
 | `[latency] mode` | `nxrt.ini` | `off` (default), `on` or `boost`: NVIDIA Reflex or AMD Anti-Lag 2; `framewarp` turns it on by itself, `[dlss] frame_gen = dlss` keeps it off |
 | `[hdr] mode` | `controls.ini` | HDR output: `auto` (default, on when Windows has HDR on), `on` or `off`; set from F1 |
 | `[hdr] paper_white_nits`, `peak_nits` | `controls.ini` | brightness of normal white (`0` = 203) and of the brightest highlights (`0` = what the display reports) |
+| `[hdr] style` | `controls.ini` | `accurate` (default, the colors of SDR with brighter highlights) or `vivid` (strong colors also use the wider P3 range of the display); set from F1 |
+| `[hdr] highlight_strength` | `controls.ini` | how bright lights, fire and effects get above normal white: `0` (as SDR) to `1` (the full brightness of the game's light), default `0.6`; set from F1 |
+| `[hdr] effect_brightness` | `controls.ini` | how bright attacks, sparks and magic get above normal white: `0` (as SDR) to `2`, default `1` (recommended); the sun, the sky and lamps stay as they are; set from F1 |
+| `[hdr] scene_precision` | `controls.ini` | `limited` (default, the game's 10 to 11 bits per color) or `full` (16 bits for smoother gradients, about 300 MB more video memory at 3440x1440); set from F1, applies at the next start |
 | `[display] window_mode`, `width`, `height` | `controls.ini` | window |
 
 Settings that exist in both files are noted in the file itself; where they disagree, the `nxrt.ini` value wins and

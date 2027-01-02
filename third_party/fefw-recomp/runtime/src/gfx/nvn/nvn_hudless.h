@@ -30,6 +30,7 @@ bool hudless_is_window_texture(Texture* t);
 void hudless_note_scene_drawn();
 bool hudless_scene_drawn_this_frame();
 void hudless_note_graded_scene();             // the game's tone map drew a scene this frame
+bool hudless_copy_failed(bool again);          // present: the picture shown has a UI, but no copy of the scene before it
 bool hudless_has_graded_scene(bool again);    // present: the picture shown holds one (a film or a 2D screen does not)
 bool hudless_pillarbox_cleared();
 void hudless_mark_pillarbox_cleared();

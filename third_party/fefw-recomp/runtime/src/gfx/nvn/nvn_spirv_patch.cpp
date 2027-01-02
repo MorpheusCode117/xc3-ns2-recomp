@@ -3,6 +3,7 @@
 #include "nvn_spirv_patch.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -165,6 +166,136 @@ enum : uint32_t { OpCapability = 17, OpExecutionMode = 16, OpConstant = 43, OpCo
                   OpAccessChain = 65, OpInBoundsAccessChain = 66, OpEmitVertex = 218, OpEmitStreamVertex = 220, OpLabel = 248,
                   DecOffset = 35, DecXfbBuffer = 36, DecXfbStride = 37, CapTransformFeedback = 53, ExecXfb = 11 };
 }  // namespace
+
+bool spirv_cut_negative_outputs(const std::vector<uint32_t>& in, uint32_t slots, std::vector<uint32_t>& out) {
+    enum : uint32_t { OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpConstantComposite = 44, OpVectorShuffle = 79, OpReturn = 253, GlslNMax = 80, ModelFragment = 4 };
+    if (in.size() < 5) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    uint32_t glsl = 0, entry = 0, f32 = 0, vec4 = 0, pointer = 0;
+    size_t first_function = 0;
+    std::map<uint32_t, uint32_t> location;
+    std::vector<uint32_t> outputs;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpExtInstImport && n.len >= 5 && std::memcmp(&w[2], "GLSL.std.450", 12) == 0) glsl = w[1];
+        else if (n.op == OpEntryPoint && n.len >= 3 && w[1] == ModelFragment) entry = w[2];
+        else if (n.op == OpDecorate && n.len == 4 && w[2] == DecorationLocation) location[w[1]] = w[3];
+        else if (n.op == OpTypeFloat && n.len == 3 && w[2] == 32) f32 = w[1];
+        else if (n.op == OpTypeVector && n.len == 4 && w[2] == f32 && w[3] == 4) vec4 = w[1];
+        else if (n.op == OpTypePointer && n.len == 4 && w[2] == StorageOutput && w[3] == vec4) pointer = w[1];
+        else if (n.op == OpFunction && !first_function) first_function = n.at;
+        else if (n.op == OpVariable && n.len == 4 && pointer && w[1] == pointer && !first_function) {
+            const auto found = location.find(w[2]);
+            const bool is_cut = found != location.end() && found->second < 32 && (slots >> found->second & 1u);
+            if (is_cut) outputs.push_back(w[2]);
+        }
+    }
+    if (!entry || !first_function || outputs.empty()) return false;
+    uint32_t bound = in[3];
+    const bool has_glsl = glsl != 0;
+    if (!has_glsl) glsl = bound++;
+    const uint32_t zero = bound++, least = bound++;
+    std::vector<uint32_t> result;
+    result.reserve(in.size() + 32);
+    result.insert(result.end(), in.begin(), in.begin() + 5);
+    bool in_entry = false;
+    for (const Inst& n : insts) {
+        if (n.op == OpMemoryModel && !has_glsl) {
+            uint32_t name[4] = {};
+            std::memcpy(name, "GLSL.std.450", 12);
+            result.insert(result.end(), {(6u << 16) | OpExtInstImport, glsl, name[0], name[1], name[2], name[3]});
+        }
+        if (n.at == first_function)
+            result.insert(result.end(), {(4u << 16) | OpConstant, f32, zero, 0u, (7u << 16) | OpConstantComposite, vec4, least, zero, zero, zero, zero});
+        if (n.op == OpFunction) in_entry = in[n.at + 2] == entry;
+        if (n.op == OpReturn && in_entry) {
+            for (const uint32_t variable : outputs) {
+                const uint32_t written = bound++, cut = bound++, kept_alpha = bound++;
+                result.insert(result.end(), {(4u << 16) | OpLoad, vec4, written, variable, (7u << 16) | OpExtInst, vec4, cut, glsl, GlslNMax, written, least,
+                                             (9u << 16) | OpVectorShuffle, vec4, kept_alpha, cut, written, 0u, 1u, 2u, 7u, (3u << 16) | OpStore, variable, kept_alpha});
+            }
+        }
+        result.insert(result.end(), in.begin() + static_cast<std::ptrdiff_t>(n.at), in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
+    }
+    result[3] = bound;
+    out = std::move(result);
+    return true;
+}
+
+bool spirv_add_luminance_output(const std::vector<uint32_t>& in, uint32_t slot, bool uses_alpha, std::vector<uint32_t>& out) {
+    enum : uint32_t { OpConstantComposite = 44, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpFMul = 133, OpDot = 148, OpReturn = 253, ModelFragment = 4 };
+    if (in.size() < 5) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    uint32_t entry = 0, f32 = 0, vec4 = 0, pointer = 0, light = 0;
+    size_t entry_point = 0, first_type = 0, first_function = 0;
+    std::map<uint32_t, uint32_t> location;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (!first_type && is_type_or_constant(n.op)) first_type = n.at;
+        if (n.op == OpEntryPoint && n.len >= 3 && w[1] == ModelFragment) { entry = w[2]; entry_point = n.at; }
+        else if (n.op == OpDecorate && n.len == 4 && w[2] == DecorationLocation) location[w[1]] = w[3];
+        else if (n.op == OpTypeFloat && n.len == 3 && w[2] == 32) f32 = w[1];
+        else if (n.op == OpTypeVector && n.len == 4 && w[2] == f32 && w[3] == 4) vec4 = w[1];
+        else if (n.op == OpTypePointer && n.len == 4 && w[2] == StorageOutput && w[3] == vec4) pointer = w[1];
+        else if (n.op == OpFunction && !first_function) first_function = n.at;
+        else if (n.op == OpVariable && n.len >= 4 && w[3] == StorageOutput && !first_function) {
+            const auto found = location.find(w[2]);
+            if (found == location.end()) continue;
+            if (found->second == slot) return false;
+            if (found->second == 0 && pointer && w[1] == pointer) light = w[2];
+        }
+    }
+    if (!entry || !first_type || !first_function || !light) return false;
+    uint32_t bound = in[3];
+    const uint32_t added = bound++, zero = bound++, weights = bound++, red = bound++, green = bound++, blue = bound++;
+    std::vector<uint32_t> result;
+    result.reserve(in.size() + 64);
+    result.insert(result.end(), in.begin(), in.begin() + 5);
+    bool in_entry = false;
+    for (const Inst& n : insts) {
+        const auto begin = in.begin() + static_cast<std::ptrdiff_t>(n.at);
+        if (n.at == entry_point) {
+            result.push_back(((n.len + 1) << 16) | OpEntryPoint);
+            result.insert(result.end(), begin + 1, begin + static_cast<std::ptrdiff_t>(n.len));
+            result.push_back(added);
+            continue;
+        }
+        if (n.at == first_type) result.insert(result.end(), {(4u << 16) | OpDecorate, added, DecorationLocation, slot});
+        if (n.at == first_function)
+            result.insert(result.end(), {(4u << 16) | OpVariable, pointer, added, StorageOutput, (4u << 16) | OpConstant, f32, zero, 0u,
+                                         (4u << 16) | OpConstant, f32, red, std::bit_cast<uint32_t>(0.2126f), (4u << 16) | OpConstant, f32, green, std::bit_cast<uint32_t>(0.7152f),
+                                         (4u << 16) | OpConstant, f32, blue, std::bit_cast<uint32_t>(0.0722f),
+                                         (7u << 16) | OpConstantComposite, vec4, weights, red, green, blue, zero});
+        if (n.op == OpFunction) in_entry = in[n.at + 2] == entry;
+        if (n.op == OpReturn && in_entry) {
+            const uint32_t written = bound++, luminance = bound++, value = bound++;
+            uint32_t shown = luminance;
+            result.insert(result.end(), {(4u << 16) | OpLoad, vec4, written, light, (5u << 16) | OpDot, f32, luminance, written, weights});
+            if (uses_alpha) {
+                const uint32_t alpha = bound++;
+                shown = bound++;
+                result.insert(result.end(), {(5u << 16) | OpCompositeExtract, f32, alpha, written, 3u, (5u << 16) | OpFMul, f32, shown, luminance, alpha});
+            }
+            result.insert(result.end(), {(7u << 16) | OpCompositeConstruct, vec4, value, shown, shown, zero, zero, (3u << 16) | OpStore, added, value});
+        }
+        result.insert(result.end(), begin, begin + static_cast<std::ptrdiff_t>(n.len));
+    }
+    result[3] = bound;
+    out = std::move(result);
+    return true;
+}
 
 bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, std::vector<SpvXfbOutput>* layout, uint32_t* stride) {
     if (in.size() < 5) return false;
