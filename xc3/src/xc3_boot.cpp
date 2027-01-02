@@ -6381,11 +6381,9 @@ int main(int argc, char **argv) {
                                           {main_base + 0xfddce4, 0xa9bb7bfdu}, {main_base + 0xfdcd18, 0x97ff6c9eu}, {main_base + 0xfdcde8, 0x97ff6c62u},
                                           {main_base + 0xfb7fe4, 0xa9bb7bfdu}, {main_base + 0xfb67a4, 0x5400058bu}, {main_base + 0xfb75e4, 0xa9bd7bfdu},
                                           {main_base + 0xfb7684, 0xa9bd7bfdu}, {main_base + 0xfb7704, 0xa9bd7bfdu}, {main_base + 0xfb6104, 0xa9bc7bfdu}});
-    if (has_scene_code) {
-        xc3::arm_native_scene(main_base);
-        // safe with its hooks on main+0x103ddb0 and main+0xfddce0, which fill what the game writes after its first use
-        if (!nxrt::config_has("nvn", "send_ahead")) nxrt::config_set("nvn", "send_ahead", "1");
-    }
+    // No [nvn] send_ahead: a part is handed over in the middle of a list, and the game still writes memory it reads after that (the leaf
+    // shadows of trees jump for one frame every few seconds)
+    if (has_scene_code) xc3::arm_native_scene(main_base);
     const bool has_blended_objects = has_code({{main_base + 0x1017c9c, 0x52a1041bu}, {main_base + 0x1017d08, 0x52800280u}, {main_base + 0x1017f2c, 0x52a1041bu},
                                                {main_base + 0x1017f6c, 0x52800280u}, {main_base + 0x101800c, 0xf9455e68u}});
     if (has_blended_objects) xc3::arm_blended_objects(main_base);

@@ -3,6 +3,7 @@
 ## Next release
 
 - **Fewer freezes in cutscenes**: 244 missing effect and object pipelines were added to the shipped list, so they are built before the game starts and not in the middle of a scene. Run Set up again to get them.
+- **Tree shadows no longer jump**: in forests such as the Plain of Ribbi, the leaf shadows on the ground and rocks jumped to another place for one frame every few seconds, on NVIDIA and AMD alike. The graphics card now starts on a frame once the game has handed all of it over (`[nvn] send_ahead` is off by default). `send_ahead = 1` under `[nvn]` brings back the old behaviour.
 
 ## 0.0.5
 
