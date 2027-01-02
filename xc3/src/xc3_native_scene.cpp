@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Native versions of functions the drawing thread spends much of its time in. They write the same bytes and call the same game functions in
 // the same order as the lifted ones they replace; the textures of a material are bound the same, but joined:
-//   main+0x1027b40  one 28-byte half-float row per selected instance
+//   main+0x1027b40  one 28-byte half-float row per selected instance (xc3_instance_rows.cpp)
 //   main+0x1025820  selects blocks of instances (grass) and fades them in and out
 //   main+0x10262c0  selects single instances by distance and view
 //   main+0x10e58c0  walks the tree of a map's parts
@@ -27,13 +27,12 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
-#include <numbers>
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/hooks.h"
 #include "nxrt/nvn_backend.h"
-#include "xc3_parallel_scene.h"
+#include "xc3_instance_rows.h"
 #include "xc3_scene.h"
 
 namespace xc3 {
@@ -53,196 +52,21 @@ float call_sinf(Ctx* c, float angle, uint32_t return_offset) {
     return c->v[0].f[0];
 }
 
-float call_cosf(Ctx* c, float angle, uint32_t return_offset) {
-    set_float_argument(c, angle);
-    call_guest(c, g_main_base + 0x1492af0, return_offset);
-    return c->v[0].f[0];
-}
-
 // ---- main+0x1027b40: instance rows --------------------------------------------------------------------------------------------------
-
-struct TransientBuffer {
-    uint64_t unused0;
-    uint32_t used;
-    uint32_t unused1;
-    uint32_t base;
-    uint32_t unused2;
-    uint64_t memory;
-};
-static_assert(offsetof(TransientBuffer, memory) == 24);
-
-// cos, sin, 1 and -sin of every angle byte, from the game's own sinf and cosf.
-struct TurnTable {
-    alignas(16) float turns[256][4];
-
-    explicit TurnTable(Ctx* c) {
-        const GuestFrame frame(c, 176, 80);
-        for (uint32_t angle = 0; angle < 256; ++angle) {
-            const float radians = static_cast<float>(angle) * (std::numbers::pi_v<float> / 128.0f);
-            const float sine = call_sinf(c, radians, 0x1027e94);
-            const float cosine = call_cosf(c, radians, 0x1027ea4);
-            turns[angle][0] = cosine;
-            turns[angle][1] = sine;
-            turns[angle][2] = 1.0f;
-            turns[angle][3] = -sine;
-        }
-    }
-};
-
-struct InstanceRow {
-    uint16_t halves[12];
-    uint8_t color[4];
-};
-static_assert(sizeof(InstanceRow) == 28);
-
-// The game's half float (main+0xfbf6e0): the exponent is clamped to the normal range and the fraction is cut, so zero becomes 2^-14.
-uint16_t pack_half(float value) {
-    const uint32_t bits = std::bit_cast<uint32_t>(value);
-    const uint32_t exponent = std::clamp((bits >> 23) & 0xffu, 113u, 142u) - 112u;
-    return static_cast<uint16_t>(((bits >> 16) & 0x8000u) | (exponent << 10) | ((bits >> 13) & 0x3ffu));
-}
-
-[[gnu::target("sse4.1")]] __m128i pack_halves(__m128 low, __m128 high) {
-    const __m128i a = _mm_castps_si128(low);
-    const __m128i b = _mm_castps_si128(high);
-    const __m128i sign_exponent = _mm_packus_epi32(_mm_srli_epi32(a, 23), _mm_srli_epi32(b, 23));
-    const __m128i fraction = _mm_packus_epi32(_mm_srli_epi32(_mm_slli_epi32(a, 9), 22), _mm_srli_epi32(_mm_slli_epi32(b, 9), 22));
-    const __m128i exponent = _mm_and_si128(sign_exponent, _mm_set1_epi16(0xff));
-    const __m128i clamped = _mm_max_epi16(_mm_min_epi16(exponent, _mm_set1_epi16(142)), _mm_set1_epi16(113));
-    const __m128i field = _mm_slli_epi16(_mm_sub_epi16(clamped, _mm_set1_epi16(112)), 10);
-    const __m128i sign = _mm_slli_epi16(_mm_and_si128(sign_exponent, _mm_set1_epi16(0x100)), 7);
-    return _mm_or_si128(_mm_or_si128(sign, field), fraction);
-}
-
-class RowWriter {
-public:
-    [[gnu::target("sse4.1")]] RowWriter(const TurnTable& table, Vec3 camera, float size)
-        : table_(table),
-          camera_(camera),
-          size_(size),
-          size_step_(fp_mul32(fp_add32(size, size), 1.0f / 32.0f)),
-          // @invariant below this bound rounding 1 + index * step to double first never changes the float the game's fused multiply-add gives
-          has_plain_sizes_(std::fabs(size_step_) < 0x1p40f),
-          origin_(_mm_setr_ps(std::floor(camera.x), std::floor(camera.y), std::floor(camera.z), 0.0f)) {}
-
-    [[gnu::target("sse4.1")]] void write(const InstancePoint& point, InstanceRow& row) const {
-        const uint32_t size_index = point.get_size_index();
-        const float size = static_cast<float>(1.0 + static_cast<double>(size_index) * static_cast<double>(size_step_)) - size_;
-        const __m128 basis = _mm_mul_ps(_mm_load_ps(table_.turns[point.get_angle()]), _mm_set1_ps(size));
-        const __m128 position_mask = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
-        const __m128 position = _mm_and_ps(_mm_loadu_ps(&point.position.x), position_mask);
-        const __m128 lifted = _mm_add_ps(position, _mm_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f));   // the game adds a height of +0 to y
-        const __m128 offset = _mm_sub_ps(lifted, origin_);
-        const bool has_nan = _mm_movemask_ps(_mm_cmpunord_ps(offset, offset)) != 0;
-        if (has_nan || !has_plain_sizes_) return write_exact(point, row);
-
-        // halves: cos, sin, size, -sin, x, y, z, 0
-        const __m128i halves = pack_halves(basis, offset);
-        const __m128i first = _mm_shuffle_epi8(halves, _mm_setr_epi8(0, 1, 14, 15, 2, 3, 8, 9, 14, 15, 4, 5, 14, 15, 10, 11));
-        const __m128i last = _mm_shuffle_epi8(halves, _mm_setr_epi8(6, 7, 14, 15, 0, 1, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(&row.halves[0]), first);
-        _mm_storel_epi64(reinterpret_cast<__m128i*>(&row.halves[8]), last);
-        std::memcpy(row.color, point.color, sizeof row.color);
-    }
-
-private:
-    // One operation at a time with the game's NaN rules.
-    [[gnu::noinline]] void write_exact(const InstancePoint& point, InstanceRow& row) const {
-        const float* turn = table_.turns[point.get_angle()];
-        const float size = fp_sub32(fp_fma32(static_cast<float>(point.get_size_index()), size_step_, 1.0f), size_);
-        const float cosine = fp_mul32(turn[0], size);
-        const float sine = fp_mul32(turn[1], size);
-        const float x = fp_sub32(point.position.x, fp_frint32(camera_.x, 2));
-        const float y = fp_sub32(fp_add32(point.position.y, 0.0f), fp_frint32(camera_.y, 2));
-        const float z = fp_sub32(point.position.z, fp_frint32(camera_.z, 2));
-        const float cells[12] = {cosine, 0.0f, sine, x, 0.0f, size, 0.0f, y, fp_neg32(sine), 0.0f, cosine, z};
-        std::transform(std::begin(cells), std::end(cells), row.halves, pack_half);
-        std::memcpy(row.color, point.color, sizeof row.color);
-    }
-
-    const TurnTable& table_;
-    Vec3 camera_;
-    float size_;
-    float size_step_;
-    bool has_plain_sizes_;
-    __m128 origin_;
-};
-
-uint32_t sum_counts(const uint16_t* counts) {
-    uint32_t sum = 0;
-    for (uint32_t slot = 0; slot < 32; ++slot) sum += counts[slot];
-    return sum;
-}
-
-uint16_t saturate_count(uint32_t count) { return static_cast<uint16_t>(std::min(count, 0xffffu)); }
-uint32_t align_to_32(uint32_t size) { return size + (-size & 31u); }
-
-void write_solid_rows(const RowWriter& writer, const SolidList* list, InstanceRow* row) {
-    for (; list != nullptr; list = list->next) {
-        for (int32_t i = 0; i < list->count; ++i) writer.write(*list->points[i], *row++);
-    }
-}
-
-void write_faded_rows(const RowWriter& writer, const FadedList* list, InstanceRow* row) {
-    for (; list != nullptr; list = list->next) {
-        for (int32_t i = 0; i < list->count; ++i, ++row) {
-            writer.write(*list->points[i], *row);
-            row->color[3] = list->alphas[i];
-        }
-    }
-}
-
-bool has_points(const FadedList* list) {
-    for (; list != nullptr; list = list->next) {
-        if (list->count > 0) return true;
-    }
-    return false;
-}
 
 int write_instance_rows(Ctx* c, uint64_t, void*) {
     DrawCell& cell = *guest<DrawCell>(c->x[1]);
     if (cell.instance_count == 0) return 1;
-
     TransientBuffer& buffer = *guest<TransientBuffer>(c->x[2]);
-    const SolidList* solid = guest<const SolidList>(c->x[3]);
-    const FadedList* faded = guest<const FadedList>(c->x[4]);
-    const float size = c->v[0].f[0];
-    static const TurnTable table(c);
-
-    const uint32_t offset = align_to_32(buffer.used);
-    buffer.used = offset;
-    InstanceRow* const rows = guest<InstanceRow>(buffer.memory + static_cast<uint32_t>(buffer.base + offset));
-    cell.unused1 = 0;
-    cell.unused2 = 0;
-    cell.draw_count = 1;
-    *cell.solid_offset = offset;
-
-    const uint32_t solid_count = sum_counts(cell.solid_counts);
-    const uint32_t faded_count = sum_counts(cell.faded_counts);
-    const uint32_t row_size = sizeof(InstanceRow);
-    const uint32_t solid_size = align_to_32(solid_count * row_size);
-    cell.solid_counts[0] = saturate_count(solid_count);
-    cell.faded_counts[0] = saturate_count(faded_count);
-    *cell.faded_offset = solid_size + offset;
-    buffer.used += solid_size + faded_count * row_size;
-
     const uint64_t camera = load<uint64_t>(get_engine() + 2824);
-    const RowWriter writer(table, load<const View*>(camera + 16)->position, size);
-    const bool has_faded = has_points(faded);
-    if (has_faded) cell.flags |= 8;
-
-    InstanceRow* const faded_rows = guest<InstanceRow>(to_guest(rows) + solid_size);
-    if (t_postpones_rows) {
-        postpone([writer, solid, rows] { write_solid_rows(writer, solid, rows); });
-        if (has_faded) postpone([writer, faded, faded_rows] { write_faded_rows(writer, faded, faded_rows); });
-        return 1;
-    }
-    write_solid_rows(writer, solid, rows);
-    write_faded_rows(writer, faded, faded_rows);
+    const Vec3 position = load<const View*>(camera + 16)->position;
+    write_single_rows(c, cell, guest<const SolidList>(c->x[3]), guest<const FadedList>(c->x[4]), c->v[0].f[0], position, buffer);
     return 1;
 }
 
 // ---- main+0x1025820: instance blocks ------------------------------------------------------------------------------------------------
+
+uint16_t saturate_count(uint32_t count) { return static_cast<uint16_t>(std::min(count, 0xffffu)); }
 
 int select_instance_blocks(Ctx* c, uint64_t, void*) {
     const BlockSet& set = *guest<const BlockSet>(c->x[0]);

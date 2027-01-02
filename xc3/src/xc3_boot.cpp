@@ -1325,6 +1325,12 @@ static void arm_manual_exposure_ring_fix_301(uint64_t main_base) {
     }
 }
 
+// [xc3] grass_density: plants in place of each one of the grass
+static uint32_t read_grass_density() {
+    const double density = std::clamp(nxrt::config_get_double("xc3", "grass_density", 1.0), 1.0, 10.0);
+    return static_cast<uint32_t>(std::lround(density));
+}
+
 // NVN performance/correctness defaults that do not depend on main-relative hook addresses (must run on 3.0.0 as well as
 // builds with XC3_ARM_XC3_MAIN_SITES). User settings in nxrt.ini or NXRT_* env vars always win (config_has check).
 static void arm_xc3_nvn_defaults() {
@@ -1364,6 +1370,11 @@ static void arm_xc3_nvn_defaults() {
     // The effects' particle updates (vertex shaders writing storage) stay in the capture's copy: written back, their whole ranges
     // went over the CPU's next-frame words and the waterfall mist blinked (nvn_replay.cpp, [nvn] mirror_gfx_storage_writeback).
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
+    // Longer distances bring thousands of plants, which bind up to 100 MiB of the 320 MiB geometry pool each (nvn_gpu_pool.cpp). The game's own
+    // distances keep the smaller copy, for cards with little video memory. Denser grass needs the whole one too: the GPU writes its rows there.
+    const bool is_drawn_farther = nxrt::config_get_double("xc3", "draw_distance", 1.0) > 1.0 || nxrt::config_get_double("xc3", "grass_distance", 1.0) > 1.0;
+    const bool needs_whole_copy = is_drawn_farther || read_grass_density() > 1;
+    if (needs_whole_copy && !nxrt::config_has("nvn", "pool_mirror_whole_mb")) nxrt::config_set("nvn", "pool_mirror_whole_mb", "320");
     if (!nxrt::config_has("nvn", "early_fragment_tests")) nxrt::config_set("nvn", "early_fragment_tests", "early");
     NXLOG_I("xc3", "present_ahead = %s (0: the game waits for each present; [nvn] present_ahead overrides this default)",
             nxrt::config_get_str("nvn", "present_ahead", "").c_str());
@@ -2048,6 +2059,7 @@ static bool g_uw_edges = true;
 static int g_uw_trace = 0;
 
 static thread_local int t_ui_on_output = 0;
+static thread_local float t_ui_width = 0.0f, t_ui_height = 0.0f;   // of the target the UI is drawn on
 static thread_local int t_ui_in_rect = 0;
 static thread_local uint64_t t_ui_cam = 0;
 static thread_local uint32_t t_ui_frame = 0;
@@ -2411,6 +2423,8 @@ static UwShift uw_item_shift(const ::Ctx* c, float lo, float hi, int edge, float
         }
         return {point->x * (1.0f - k) + point->shift_x * k, point->shift_y};
     }
+    const bool is_fitted = g_uw_w != 0;
+    if (!is_fitted) return {};
     const bool is_menu = depth > 0 && uw_is_menu(objects[0]);
     const UwLayout &layout = uw_add_item(depth > 0 ? objects[0] : uw_node(c), is_menu, lo, hi, edge != 0);
     const std::optional<int> layout_side = g_uw_edges ? layout.side : 0;
@@ -2423,6 +2437,8 @@ static void uw_note_target(int w, int h, bool is_display) {
     const int on = !is_fitted || (w == static_cast<int>(g_uw_w) && h == static_cast<int>(g_uw_h)) ? 1 : 0;
     if (on) t_ui_frame = nxrt::nvn::guest_present_count();
     t_ui_on_output = on;
+    t_ui_width = static_cast<float>(w);
+    t_ui_height = static_cast<float>(h);
     t_ui_in_rect = 0;
     t_ui_cam = 0;
 }
@@ -2455,6 +2471,8 @@ static std::optional<int> uw_find_tilted_side(const UwLayout &layout) {
 
 // A tilted 3D panel beside the centre (the ability wheel of a fight) moves to its screen edge as a whole: its camera moves, so its shape stays.
 static void uw_move_tilted_panel(const ::Ctx *c, const float *item, float *camera) {
+    const bool is_fitted = g_uw_w != 0;
+    if (!is_fitted) return;
     uint64_t objects[16];
     const int depth = uw_object_chain(c, objects, 16);
     const bool is_at_world_point = std::any_of(objects, objects + depth, [](uint64_t object) { return uw_find_marked_slot(object) >= 0; });
@@ -2532,23 +2550,23 @@ static void uw_ubo_bind(uint32_t stage, int index, uint64_t addr, uint64_t size)
 }
 
 static void uw_rect(float r[4], bool viewport) {
-    const bool is_fitted = g_uw_w != 0;
-    if (!is_fitted || !t_ui_on_output) return;
-    if (r[0] <= 0.0f && r[2] >= static_cast<float>(g_uw_w)) {
+    const bool has_target = t_ui_width > 0.0f;
+    if (!has_target || !t_ui_on_output) return;
+    if (r[0] <= 0.0f && r[2] >= t_ui_width) {
         if (viewport) t_ui_in_rect = 0;
         return;
     }
     ::Ctx *c = nxrt::kernel::current_ctx();
     if (!c || uw_frame_lr(c->x[31], c->x[29]) != g_main_base + UW_CLIP_LR) return;
     const float k = g_uw_k;
-    const float mid = static_cast<float>(g_uw_w) * 0.5f;
+    const float mid = t_ui_width * 0.5f;
     const float lo = r[0] / mid - 1.0f, hi = (r[0] + r[2]) / mid - 1.0f;
     const UwShift shift = uw_item_shift(c, lo, hi, 0, k);
     const float x = mid + (r[0] - mid) * k + shift.x * mid;
     const float w = r[2] * k;
     r[0] = std::floor(x + 0.5f);
     r[2] = std::floor(x + w + 0.5f) - r[0];
-    r[1] -= std::floor(shift.y * static_cast<float>(g_uw_h) * 0.5f + 0.5f);
+    r[1] -= std::floor(shift.y * t_ui_height * 0.5f + 0.5f);
     if (viewport) t_ui_in_rect = 1;
 }
 
@@ -3133,6 +3151,15 @@ static void hold_view_still(::Ctx* c, uint64_t, void*) {
     c->v[1].f[0] = 0.0f;
 }
 
+// main+0x2f170 gives all effects (particles, trails, smoke) their camera for one of their passes. w3 = 1: the view's projection without the
+// picture's jitter. The game asks for that in every see-through pass, but the upscaler takes the jitter out of everything drawn before it, so
+// these effects wobbled by it. Only the pass after the upscaler, called from main+0x302b0, needs the projection without it.
+static int give_effects_jitter(::Ctx* c, uint64_t, void*) {
+    const bool is_after_upscaler = c->x[30] == g_main_base + 0x302b4;
+    if (!is_after_upscaler) c->x[3] = 0;
+    return 0;
+}
+
 // main+0xfccf98, in the update of render view x19 from its camera: s6 = the vertical field of view in degrees, s4 = the view's aspect. The
 // view builds its matrices and culling from them. View 0 is the screen's; the game's own camera keeps its field of view.
 static void update_screen_view(::Ctx* c, uint64_t, void*) {
@@ -3164,14 +3191,16 @@ static void arm_panini() {
 static void arm_screen_view(uint64_t main_base) {
     const bool is_300 = has_code({{main_base + 0xfccf00, 0xd503237fu}, {main_base + 0xfccf94, 0xbd41f906u}, {main_base + 0xfccf98, 0x529f46a8u},
                                   {main_base + 0xfccfb0, 0x1e3f08c6u}, {main_base + 0xfcd998, 0x2d400520u}, {main_base + 0xfcd99c, 0xf945a109u},
-                                  {main_base + 0xfee254, 0xb8366801u}, {main_base + 0x1467844, 0x1e240864u}});
+                                  {main_base + 0xfee254, 0xb8366801u}, {main_base + 0x1467844, 0x1e240864u}, {main_base + 0x2f200, 0x720002ffu},
+                                  {main_base + 0x2f21c, 0x9a881128u}, {main_base + 0x302b0, 0x97fffbb0u}});
     if (!is_300) {
-        NXLOG_W("xc3", "the screen's view: not the 3.0.0 code, no Panini projection and the game's jitter stays on");
+        NXLOG_W("xc3", "the screen's view: not the 3.0.0 code, no Panini projection, the game's jitter stays on and its effects miss it");
         return;
     }
     if (g_uw_w != 0) arm_panini();
     nxrt::hook_add_inline(main_base + 0xfccf98, update_screen_view);
     nxrt::hook_add_inline(main_base + 0xfcd99c, hold_view_still);
+    nxrt::hook_add_entry(main_base + 0x2f170, give_effects_jitter);
 }
 
 static void arm_xc3_ns2_ultrawide(uint64_t main_base) {
@@ -3286,6 +3315,32 @@ static void pop_register_full(Ctx* c, uint64_t, void*) {
     }
 }
 
+// main+0x7c640 lists the creatures in reach on its stack: 128 places, then the count. The console has 70 at most, so the game never checks
+// for a full list, and the 129th would overwrite the count. It takes the last place instead.
+static void keep_creature_list_in_bounds(Ctx* c, uint64_t, void*) {
+    constexpr uint64_t kPlaces = 128, kCount = 0x1440;
+    const uint64_t count_address = c->x[31] + kCount;
+    const bool is_full = guest_load<uint64_t>(count_address) >= kPlaces;
+    if (is_full) guest_store<uint64_t>(count_address, kPlaces - 1);
+}
+
+// Swaying plants write their vertices into a 100 MiB buffer on the GPU. Each plant binds the whole rest of it, which fits no piece of the
+// pool's copy in video memory (nvn_gpu_pool.cpp), so the GPU would read and write them in the PC's memory. main+0x1102ac0 resets the mark of
+// what a frame has used, before the next frame takes anything: after a frame that used little, the plants bind a part that fits.
+static int bind_used_plant_memory(Ctx* c, uint64_t, void*) {
+    constexpr uint64_t kBoundSize = 0xd08 + 4, kUsedSize = 0xd40;
+    constexpr uint32_t kLittleUsed = 8u << 20, kPartSize = 24u << 20, kWholeSize = 100u << 20;
+    const uint64_t renderer = guest_load<uint64_t>(c->x[0]);
+    const uint32_t used_size = guest_load<uint32_t>(renderer + kUsedSize);
+    guest_store<uint32_t>(renderer + kBoundSize, used_size <= kLittleUsed ? kPartSize : kWholeSize);
+    return 0;
+}
+
+static void arm_plant_memory(uint64_t main_base) {
+    const bool is_known = has_code({{main_base + 0x1102ac4, 0xa9be7bfdu}, {main_base + 0x1102ae8, 0xb90d411fu}, {main_base + 0xfc0890, 0xb9400400u}, {main_base + 0x10fb9fc, 0x52a0c801u}});
+    if (is_known) nxrt::hook_add_entry(main_base + 0x1102ac0, bind_used_plant_memory);
+}
+
 // A grass draw count the game just stored as u16: 65535 when the sum it came from no longer fits, instead of the wrapped value.
 static void saturate_u16_count(uint64_t sum, uint64_t address) {
     if (static_cast<uint32_t>(sum) > 0xffffu) guest_store<uint16_t>(address, 0xffffu);
@@ -3310,6 +3365,7 @@ static void arm_distances(uint64_t main_base) {
     const float draw = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "draw_distance", 1.0), 0.5, 10.0));
     const float enemy = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "enemy_distance", 1.0), 0.5, 3.0));
     const float grass = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "grass_distance", 1.0), 0.5, 10.0));
+    xc3::set_grass_density(read_grass_density(), grass);
     g_distances.geometry_inv_sq = 1.0f / (draw * draw);
     g_distances.geometry = draw;
     g_distances.grass = grass;
@@ -3375,6 +3431,7 @@ static void arm_distances(uint64_t main_base) {
         nxrt::hook_add_inline(main_base + 0x10305c8, [](Ctx* c, uint64_t, void*) { c->v[2].f[0] *= g_distances.enemy_inv_sq; });
     }
     if (g_distances.enemy_budget != 70u) {
+        nxrt::hook_add_inline(main_base + 0x7ca64, keep_creature_list_in_bounds);
         nxrt::hook_add_inline(main_base + 0xcbb604, [](Ctx* c, uint64_t, void*) {
             c->x[8] = (std::max)(g_distances.enemy_budget, static_cast<uint32_t>(c->x[22]));
         });
@@ -6301,6 +6358,7 @@ int main(int argc, char **argv) {
     // without a re-lift: both site addresses are already in build\sites-main.txt (HANDOVER 19.9, step P3).
     arm_xc3_nvn_defaults();
     arm_engine_scale(main_base);
+    arm_plant_memory(main_base);
     arm_native_scene(main_base);
     arm_limiter_sleep(main_base);
     arm_frame_clock(main_base);

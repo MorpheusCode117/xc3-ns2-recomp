@@ -540,14 +540,19 @@ def step_lift(r, repo, install, jobs=0):
     # The lift, not the libraries: the link below compiles the lifted C++ itself, so -LiftOnly never produces the .lib
     # files this used to look for (and looking for them would re-run the lift on every setup).
     lift = repo / "xc3" / "build" / "xc3" / "lift"
-    if all((lift / m / ("module_%s.cpp" % m)).is_file() for m in MODULES):
+    obj = repo / "xc3" / "build" / "xc3" / "obj"
+    manifest = load_install_manifest(install)
+    want_lift = lift_inputs_hash(repo, exefs_dir)
+    prev_lift = manifest.get("lift")
+    drop_stale_lift(r, prev_lift, want_lift, lift, obj)
+    all_lifted = all((lift / m / ("module_%s.cpp" % m)).is_file() for m in MODULES)
+    if all_lifted and prev_lift == want_lift:
         return r.end_step("lift", started, True, "the lifted code is already there")
     # -LiftOnly: the link below builds the release split with Zig, which compiles the lift itself. The clang-cl objects
     # this script would produce are not used by it (and the stub link at its end fails by design), so the lift is all a
     # checkout needs from here.
     argv = pwsh(repo / "tools" / "build" / "build.ps1", "-Exefs", exefs_dir, "-Run:$false", "-LiftOnly",
-                "-Modules", ",".join(MODULES), "-LiftDir", repo / "xc3" / "build" / "xc3" / "lift",
-                "-ObjDir", repo / "xc3" / "build" / "xc3" / "obj", "-LibDir", lib)
+                "-Modules", ",".join(MODULES), "-LiftDir", lift, "-ObjDir", obj, "-LibDir", lib)
     if jobs > 0:
         # The build script's own default is 10 concurrent clang-cl, which is what it takes to run the largest
         # translation units out of memory on a busy machine: measured 10 failures that each compiled in 2-4 s by
@@ -555,6 +560,9 @@ def step_lift(r, repo, install, jobs=0):
         r.log("  jobs: %d" % jobs)
         argv += ["-Jobs", str(jobs)]
     rc = r.run(argv, cwd=repo, on_line=build_progress(r, "lift"))
+    if rc == 0:
+        manifest["lift"] = want_lift
+        save_install_manifest(install, manifest, dry=r.dry)
     return r.end_step("lift", started, rc == 0, "" if rc == 0 else "build.ps1 failed")
 
 
@@ -1248,6 +1256,23 @@ def lift_inputs_hash(repo, exefs_dir):
     return {"tool": tool_hash, "modules": mods}
 
 
+def drop_stale_lift(r, prev_lift, want_lift, lift, obj):
+    """Remove the lifted modules whose hook list, game file or lifter changed since the last Set up."""
+    if not isinstance(prev_lift, dict) or prev_lift == want_lift:
+        return
+    tool_changed = prev_lift.get("tool") != want_lift.get("tool")
+    prev_mods = prev_lift.get("modules") if isinstance(prev_lift.get("modules"), dict) else {}
+    stale_mods = [m for m in MODULES if tool_changed or prev_mods.get(m) != want_lift["modules"].get(m)]
+    if not stale_mods:
+        return
+    r.log("  lift inputs changed for: %s" % ", ".join(stale_mods))
+    if r.dry:
+        return
+    for m in stale_mods:
+        shutil.rmtree(lift / m, ignore_errors=True)
+        shutil.rmtree(obj / m, ignore_errors=True)
+
+
 def lift_headers_hash(repo):
     """Content hash of the headers the lifted code includes."""
     inc = Path(repo) / "third_party" / "nxrecomp" / "recomp" / "include"
@@ -1630,16 +1655,7 @@ def step_lift_package(r, repo, install, py, jobs):
         save_install_manifest(install, manifest, dry=r.dry)
         write_guest_names(r, repo, install, lift)
         return r.end_step("lift", started, True, "the lifted code is already there")
-    if isinstance(prev_lift, dict) and prev_lift != want_lift:
-        tool_changed = prev_lift.get("tool") != want_lift.get("tool")
-        prev_mods = prev_lift.get("modules") if isinstance(prev_lift.get("modules"), dict) else {}
-        stale_mods = [m for m in MODULES if tool_changed or prev_mods.get(m) != want_lift["modules"].get(m)]
-        if stale_mods:
-            r.log("  lift inputs changed for: %s" % ", ".join(stale_mods))
-            if not r.dry:
-                for m in stale_mods:
-                    shutil.rmtree(lift / m, ignore_errors=True)
-                    shutil.rmtree(obj / m, ignore_errors=True)
+    drop_stale_lift(r, prev_lift, want_lift, lift, obj)
     n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
     done = 0
     tasks = []
@@ -2735,7 +2751,7 @@ def step_done_package(r, repo, install):
             r.log("  seeded pipeline_keys.bin: %d pipelines added (the prewarm builds them at start-up)" % seeded)
         unshadowed = unshadow_ini(install)
         if unshadowed:
-            r.log("  nxrt.ini: dropped " + ", ".join(unshadowed) + " (the F1 page owns those; see #57 / #73)")
+            r.log("  nxrt.ini: dropped " + ", ".join(unshadowed) + " (old defaults that override today's; see #57 / #73)")
     game = install / "game"
     if not r.dry:
         game.mkdir(parents=True, exist_ok=True)
@@ -2749,9 +2765,10 @@ def step_done_package(r, repo, install):
 
 # The template used to seed keys that the F1 page owns, and nxrt.ini wins over controls.ini (play.cpp merge_env), so
 # the player's choice was replaced on every launch: [hdr] mode = auto pinned HDR (#57), [gfx] window_width/height pinned
-# the window size (#73). New installs no longer get them. An nxrt.ini written by an older template still holds them, so
+# the window size (#73). [xc3] fps = 60 held updated installs at 60 fps after the default became the display's rate.
+# New installs no longer get them. An nxrt.ini written by an older template still holds them, so
 # setup drops each one while it still carries exactly the old default - a value the player set is left alone.
-SHADOWED_DEFAULTS = (("hdr", "mode", "auto"), ("gfx", "window_width", "1920"), ("gfx", "window_height", "1080"))
+SHADOWED_DEFAULTS = (("hdr", "mode", "auto"), ("gfx", "window_width", "1920"), ("gfx", "window_height", "1080"), ("xc3", "fps", "60"))
 
 
 def _shadowed_key(section, line):
@@ -2843,7 +2860,7 @@ def merge_pipeline_keys_into(dst, seed):
 
 
 def unshadow_ini(install):
-    """Drop the keys an older template seeded with their default, so the F1 page decides those settings again."""
+    """Drop the keys an older template seeded with their default, so today's default or the F1 page decides again."""
     ini = install / "nxrt.ini"
     if not ini.is_file():
         return []
