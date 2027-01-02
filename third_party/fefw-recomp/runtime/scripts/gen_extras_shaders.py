@@ -505,7 +505,8 @@ void main() {
     float before = dot(clamp(texelFetch(u_before, pixel, 0).rgb * exposure, vec3(0.0), vec3(65504.0)), LUMINANCE);
     float added = max(whole - before, 0.0);
     float value = pc.has_values > 0.5 ? 1.0 + texelFetch(u_values, pixel, 0).r * exposure / max(added, 1e-3) : 1.0;
-    float strength = mix(1.0, pc.strength * clamp(value, 0.0, 8.0), added / whole);
+    float limited = clamp(pc.strength * value, 0.0, 1.0);   // 1: as bright as the game's light, never brighter
+    float strength = mix(1.0, limited, added / whole);
     float ratio = whole / kept;
     float part = (pow(ratio, strength) - 1.0) / max(ratio - 1.0, 1e-6);
     o_scale = vec4(mix(vec3(1.0), (1.0 + (light - 1.0) * part) / max(light, vec3(1.0)), is_above_white), 1.0);
