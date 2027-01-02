@@ -166,6 +166,9 @@ uint64_t pipeline_file_key(char kind, std::initializer_list<uint64_t> parts);
 uint64_t graphics_file_key(const GraphicsKey& key);                  // the same in every run
 uint64_t compute_file_key(const ShaderInfo* shader);
 bool pipeline_is_cached(uint64_t file_key);
+void trim_pipeline_cache(const std::unordered_set<uint64_t>& needed);     // PipelineStore::trim, by file key
+bool begin_pipeline_cache_preparation();                                  // PipelineStore::begin_preparation
+void end_pipeline_cache_preparation();
 bool pipeline_cache_is_written();                                         // finished pipelines go to the cache file, so the next start has them
 VkResult create_graphics_pipeline(uint64_t file_key, const VkGraphicsPipelineCreateInfo& gi, VkPipeline* out, bool only_from_file = false);     // VK_PIPELINE_COMPILE_REQUIRED
 VkResult create_compute_pipeline(uint64_t file_key, const VkComputePipelineCreateInfo& ci, VkPipeline* out);

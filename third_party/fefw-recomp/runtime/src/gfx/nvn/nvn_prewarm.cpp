@@ -31,6 +31,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -555,9 +556,13 @@ void prewarm_init() {
         g_path = config_get_str("nvn", "pipeline_keys", "pipeline_keys.bin");
         if (!g_enabled || g_path.empty()) {
             g_enabled = false;
+            trim_pipeline_cache({});
             return;
         }
         load_file();
+        std::unordered_set<uint64_t> needed;
+        for (const Rec& rec : g_recs) needed.insert(file_key_of(rec));
+        trim_pipeline_cache(needed);
         // [nvn] prewarm_boot = false: a key waits until the game sets one of its shaders (the old behaviour)
         const bool boot = config_get_bool("nvn", "prewarm_boot", true);
         g_rec_jobs.resize(g_recs.size());
@@ -599,7 +604,13 @@ uint64_t prewarm_records_in_file() {
 nxrt::nvn::PipelinePrepareResult prewarm_finish(const std::function<bool(uint64_t done, uint64_t total)>& progress) {
     nxrt::nvn::PipelinePrepareResult result;
     if (!pipeline_cache_is_written()) return result;
-    prewarm_init();
+    const std::future<void> init = std::async(std::launch::async, prewarm_init);      // takes seconds when it writes the cache file anew
+    const uint64_t recorded = prewarm_records_in_file();
+    while (init.wait_for(std::chrono::milliseconds(8)) != std::future_status::ready) {
+        const bool go_on = !progress || progress(0, recorded);
+        result.cancelled |= !go_on;
+    }
+    if (result.cancelled) return result;
     const auto started = std::chrono::steady_clock::now();
     uint64_t built_before = 0, failed_before = 0;
     std::vector<std::thread> helpers;

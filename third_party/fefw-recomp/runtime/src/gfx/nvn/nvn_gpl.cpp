@@ -1178,7 +1178,7 @@ std::string hex16(uint64_t h) {
 
 // The state file next to the program list: which GPU and driver the preparation ran on and whether it finished. The key changes with the
 // GPU, the driver version, the pipeline cache UUID (a driver update changes it) and the version of the part scheme in this file.
-constexpr int kPrepareScheme = 3;
+constexpr int kPrepareScheme = 4;
 std::string prepare_key(uint64_t programs) {
     const VkPhysicalDeviceProperties& p = device().properties();
     char uuid[40];
@@ -1227,6 +1227,11 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
         r.already_ready = true;
         return true;
     }
+    g_prepare_cache.store(config_get_bool("nvn", "prepare_cache", true));
+    std::error_code error;
+    std::filesystem::remove(state_path, error);          // until this preparation is complete
+    const bool may_prepare = !g_prepare_cache.load() || begin_pipeline_cache_preparation();
+    if (!may_prepare) { r.error = "the pipeline cache file cannot be written, another program may be using it"; return false; }
     // fragment shader first: programs that share one are made together, so the part of a shared fragment shader is made once per batch
     std::sort(progs.begin(), progs.end(), [](const ProgHashes& a, const ProgHashes& b) {
         return a.fs != b.fs ? a.fs < b.fs : a.vs != b.vs ? a.vs < b.vs : a.gs < b.gs;
@@ -1239,7 +1244,6 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
         g_stop = false;
     }
     g_prep_fast.store(0);
-    g_prepare_cache.store(config_get_bool("nvn", "prepare_cache", true));
     g_discard.store(true);
     const auto t0 = Clock::now();
     constexpr size_t kBatch = 192;                       // programs per batch; the shader modules and SPIR-V of a batch are released after it
@@ -1307,6 +1311,7 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
         shader_cache().release_stub_spirv();
     }
     g_discard.store(false);
+    end_pipeline_cache_preparation();
     if (o.progress) o.progress(done.load(), r.programs);
     r.fast_parts = g_prep_fast.load();
     r.prepared = prepared.load(); r.missing_shaders = missing.load(); r.failed = failed.load(); r.parts = parts.load();
