@@ -187,6 +187,9 @@ uint64_t pipeline_file_key(char kind, std::initializer_list<uint64_t> parts) {
 }
 
 bool pipeline_is_cached(uint64_t file_key) { return store().contains(file_key); }
+void trim_pipeline_cache(const std::unordered_set<uint64_t>& needed) { store().trim(needed); }
+bool begin_pipeline_cache_preparation() { return store().begin_preparation(); }
+void end_pipeline_cache_preparation() { store().end_preparation(); }
 bool pipeline_cache_is_written() { return store().is_writable(); }
 
 bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
