@@ -107,7 +107,7 @@ bool pick_word(const std::string& k, const std::string& v, const std::vector<con
 // The words the file uses for the display extras enums, indexed by the enum value (the first word of each list is the default's).
 const std::vector<const char*> kHdrModeWords = {"off", "auto", "on", "native"};
 const std::vector<const char*> kHdrFormatWords = {"auto", "hdr10", "scrgb"};
-const std::vector<const char*> kHdrStyleWords = {"accurate", "p3"};
+const std::vector<const char*> kHdrStyleWords = {"accurate", "vivid"};
 const std::vector<const char*> kScenePrecisionWords = {"limited", "full"};
 const std::vector<const char*> kUpscaleWords = {"off", "fsr1", "fsr3", "dlss", "xess", "nis", "dlaa"};
 const std::vector<const char*> kUpscaleQualityWords = {"native", "quality", "balanced", "performance", "ultra_performance", "custom"};
@@ -546,8 +546,7 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
             if (k == "deband") return set_bool(&h.deband);
             if (k == "style") {
                 int i = 0;
-                const bool is_replaced_style = lower(v) == "vivid";
-                if (!pick_word(k, is_replaced_style ? "p3" : v, kHdrStyleWords, &i, msg)) return false;
+                if (!pick_word(k, v, kHdrStyleWords, &i, msg)) return false;
                 h.style = static_cast<extras::HdrStyle>(i);
                 return true;
             }

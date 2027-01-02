@@ -244,7 +244,7 @@ void present_on_render_thread(Window* w, int index, bool again, const extras::Wa
             prm.peak_nits = hs.peak_nits;
             prm.expand_ratio = (decoded && hs.scene_hdr && hs.output != extras::OutputKind::Sdr8) ? hs.peak_ratio : 1.0f;   // an 8-bit picture is stretched
             prm.src_encoded = encoded;
-            prm.wide_color = encoded && extras::settings().hdr.style == extras::HdrStyle::P3 && hudless_has_graded_scene(again) && hdr_ui.knows_scene;
+            prm.wide_color = encoded && extras::settings().hdr.style == extras::HdrStyle::Vivid && hudless_has_graded_scene(again) && hdr_ui.knows_scene;
             prm.src_power_22 = decoded || encoded;
             prm.scene = from == src ? hdr_ui.scene : VK_NULL_HANDLE;
             prm.ui_scale = hdr_ui.ui_scale;

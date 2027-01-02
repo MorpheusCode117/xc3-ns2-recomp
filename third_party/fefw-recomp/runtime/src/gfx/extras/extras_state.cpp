@@ -61,8 +61,8 @@ Settings settings_from_config() {
     if (s.hdr.ui_white_nits != 0 && s.hdr.ui_white_nits < 80) s.hdr.ui_white_nits = 80;
     s.hdr.deband = config_get_bool("hdr", "deband", true);
     const std::string hl = lower(config_get_str("hdr", "style", "accurate"));
-    s.hdr.style = hl == "p3" || hl == "vivid" ? HdrStyle::P3 : HdrStyle::Accurate;   // vivid: the style P3 replaced
-    if (s.hdr.style == HdrStyle::Accurate && hl != "accurate") NXLOG_W("hdr", "[hdr] style = %s is not accurate or p3: accurate is used", hl.c_str());
+    s.hdr.style = hl == "vivid" ? HdrStyle::Vivid : HdrStyle::Accurate;
+    if (s.hdr.style == HdrStyle::Accurate && hl != "accurate") NXLOG_W("hdr", "[hdr] style = %s is not accurate or vivid: accurate is used", hl.c_str());
     s.hdr.highlight_strength = std::clamp(config_get_double("hdr", "highlight_strength", 0.6), 0.0, 1.0);
     s.hdr.effect_brightness = std::clamp(config_get_double("hdr", "effect_brightness", 1.0), 0.0, 2.0);
     const std::string precision = lower(config_get_str("hdr", "scene_precision", "limited"));

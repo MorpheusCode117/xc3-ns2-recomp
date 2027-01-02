@@ -36,8 +36,8 @@ void pin_render_size_tick();
 // declares for an HDR TV on Switch 2 (nn::vi layer content luminance ranges, NVN2 window colour space and HDR metadata); see docs/S14.md.
 enum class HdrMode : uint8_t { Off = 0, Auto, On, Native };
 enum class HdrFormat : uint8_t { Auto = 0, Hdr10, ScRgb };     // swapchain flavour (Auto: HDR10 when offered, else scRGB)
-// Accurate: SDR's colours with brighter highlights ([hdr] keep_highlights); P3: the same, and strong colours use the wider P3 range
-enum class HdrStyle : uint8_t { Accurate = 0, P3 };
+// Accurate: SDR's colours with brighter highlights ([hdr] keep_highlights); Vivid: the same, and strong colours use the wider P3 range
+enum class HdrStyle : uint8_t { Accurate = 0, Vivid };
 // The colours of the 3D scene before the tone map. Limited: the game's 11, 11 and 10 bits; Full: 16 bits each, for more video memory
 enum class ScenePrecision : uint8_t { Limited = 0, Full };
 

@@ -1002,7 +1002,7 @@ const char* const kExtrasFile =
     "highlight_boost = 1.5\n"
     "ui_white_nits = 150\n"
     "deband = 0\n"
-    "style = p3\n"
+    "style = vivid\n"
     "highlight_strength = 0.8\n"
     "effect_brightness = 0.7\n"
     "scene_precision = full\n"
@@ -1047,10 +1047,6 @@ NXTEST(extras_defaults) {
     REQUIRE_MSG(parse_settings("[mouse]\nyaw = 0.001\n", &s, &err), err);
     CHECK(s.extras.hdr.mode == HdrMode::Auto);
     CHECK(s.extras.latency.mode == LatencyMode::Off);
-
-    // P3 replaced the style vivid: a file that still names it stays valid.
-    REQUIRE_MSG(parse_settings("[hdr]\nstyle = vivid\n", &s, &err), err);
-    CHECK(s.extras.hdr.style == nxrt::extras::HdrStyle::P3);
 }
 
 NXTEST(extras_full_file_every_key) {
@@ -1066,7 +1062,7 @@ NXTEST(extras_full_file_every_key) {
     CHECK(s.extras.hdr.highlight_boost == 1.5);
     CHECK(s.extras.hdr.ui_white_nits == 150.0);
     CHECK(!s.extras.hdr.deband);
-    CHECK(s.extras.hdr.style == nxrt::extras::HdrStyle::P3);
+    CHECK(s.extras.hdr.style == nxrt::extras::HdrStyle::Vivid);
     CHECK(s.extras.hdr.highlight_strength == 0.8);
     CHECK(s.extras.hdr.effect_brightness == 0.7);
     CHECK(s.extras.hdr.scene_precision == nxrt::extras::ScenePrecision::Full);
@@ -1226,7 +1222,7 @@ NXTEST(extras_full_file_round_trip) {
     std::string err;
     REQUIRE_MSG(parse_settings(kExtrasFile, &s, &err), err);
     const std::string text = format_settings(s);
-    CHECK(text.find("[hdr]\nmode = on\nformat = hdr10\npeak_nits = 1000\npaper_white_nits = 250\nhighlight_boost = 1.5\nui_white_nits = 150\ndeband = 0\nstyle = p3\nhighlight_strength = 0.8\neffect_brightness = 0.7\nscene_precision = full\n") !=
+    CHECK(text.find("[hdr]\nmode = on\nformat = hdr10\npeak_nits = 1000\npaper_white_nits = 250\nhighlight_boost = 1.5\nui_white_nits = 150\ndeband = 0\nstyle = vivid\nhighlight_strength = 0.8\neffect_brightness = 0.7\nscene_precision = full\n") !=
           std::string::npos);
     CHECK(text.find("[upscale]\nmode = fsr1\nquality = quality\nsharpness = 0.5\nscene_scale = 100\nfsr_dll = C:\\Tools\\amd_fidelityfx_vk.dll\n") != std::string::npos);
     CHECK(text.find("xess_dll = \nframe_generation = 1\n") != std::string::npos);

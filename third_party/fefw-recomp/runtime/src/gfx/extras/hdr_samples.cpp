@@ -129,7 +129,7 @@ bool HdrSampler::write_sample() {
     picture.close();
     char line[256];
     std::snprintf(line, sizeof line, "%s,%llu,%.3f,%u,%u,%s,%s,%.2f,%.2f,%s,%.1f,%.1f,%.1f,%.1f\n", name, static_cast<unsigned long long>(sample_.frame), sample_.seconds,
-                  sample_.size.width, sample_.size.height, get_format_name(sample_.format), sample_.settings.style == HdrStyle::P3 ? "p3" : "accurate",
+                  sample_.size.width, sample_.size.height, get_format_name(sample_.format), sample_.settings.style == HdrStyle::Vivid ? "vivid" : "accurate",
                   sample_.settings.highlight_strength, sample_.settings.effect_brightness, sample_.settings.scene_precision == ScenePrecision::Full ? "full" : "limited", sample_.levels.paper_white_nits,
                   sample_.levels.peak_nits, sample_.settings.ui_white_nits, sample_.levels.display_sdr_white_nits);
     std::ofstream list(folder_ / "samples.csv", std::ios::app);

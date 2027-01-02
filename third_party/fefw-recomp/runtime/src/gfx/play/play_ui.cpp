@@ -174,8 +174,8 @@ constexpr extras::HdrPattern kHdrPatternKinds[] = {extras::HdrPattern::None, ext
                                                    extras::HdrPattern::Black};
 
 constexpr const char* kHdrFmtZh[] = {"自动", "HDR10", "scRGB"};
-constexpr const char* kHdrStyleZh[] = {"准确", "P3 广色域"};
-constexpr const char* kHdrStyleEn[] = {"Accurate", "P3 wide color"};
+constexpr const char* kHdrStyleZh[] = {"准确", "鲜艳"};
+constexpr const char* kHdrStyleEn[] = {"Accurate", "Vivid"};
 constexpr const char* kScenePrecisionZh[] = {"有限", "完全"};
 constexpr const char* kScenePrecisionEn[] = {"Limited", "Full"};
 constexpr const char* kHdrFmtEn[] = {"Auto", "HDR10", "scRGB"};
@@ -1386,9 +1386,9 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     int hstyle = static_cast<int>(hdr.style);
     if (card_choice("hdr_style", "HDR 风格", "HDR style",
-                    "「准确」的颜色与 SDR 相同，只让高光更亮。「P3 广色域」在此基础上让浓烈的颜色用上显示器更宽的色域。\n\n想看到美术设计的原貌就选「准确」；想要更浓郁的红、黄、绿色就选「P3 广色域」。游戏的菜单和 HUD 在两种风格下颜色相同。",
-                    "Accurate shows the same colors as SDR, with brighter highlights. P3 wide color does the same, but strong colors use the wider range of your display.\n\n"
-                    "Choose Accurate to see the game as its artists made it. Choose P3 wide color for richer reds, yellows and greens. The game's menus and HUD have the same colors in both.",
+                    "「准确」的颜色与 SDR 相同，只让高光更亮。「鲜艳」在此基础上让浓烈的颜色用上显示器更宽的色域。\n\n想看到美术设计的原貌就选「准确」；想要更浓郁的红、黄、绿色就选「鲜艳」。游戏的菜单和 HUD 在两种风格下颜色相同。",
+                    "Accurate shows the same colors as SDR, with brighter highlights. Vivid does the same, but strong colors use the wider range of your display.\n\n"
+                    "Choose Accurate to see the game as its artists made it. Choose Vivid for richer reds, yellows and greens. The game's menus and HUD have the same colors in both.",
                     &hstyle, kHdrStyleZh, kHdrStyleEn, 2, false, true)) {
         hdr.style = static_cast<extras::HdrStyle>(hstyle);
         mark(p);

@@ -1035,7 +1035,7 @@ NXTEST(hdr10_kept_highlights) {
                           })));
     REQUIRE(make_dst(r, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 8, 4));
     auto srgb = [](double e) { return e <= 0.04045 ? e / 12.92 : std::pow((e + 0.055) / 1.055, 2.4); };
-    struct Case { float peak; bool deband, power_22, wide; };   // wide: P3 leaves greys alone
+    struct Case { float peak; bool deband, power_22, wide; };   // wide: Vivid leaves greys alone
     for (const Case c : {Case{600.0f, false, true, false}, Case{400.0f, false, true, false}, Case{1000.0f, false, true, false}, Case{1000.0f, false, false, false},
                          Case{1000.0f, true, true, true}, Case{1000.0f, true, true, false}, Case{5000.0f, false, true, false}}) {
         hdr::OutputParams p = base_params(r, 8, 8);
@@ -1061,7 +1061,7 @@ NXTEST(hdr10_kept_highlights) {
     }
 }
 
-// The style P3 (wide_color): the scene's strong colours reach into P3 at the same luminance, skin stays, and a UI drawn over the scene keeps its
+// The style Vivid (wide_color): the scene's strong colours reach into P3 at the same luminance, skin stays, and a UI drawn over the scene keeps its
 // BT.709 colours. Without it every colour stays inside BT.709, highlights included.
 NXTEST(hdr_wide_color) {
     Rig r;
