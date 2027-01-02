@@ -1171,6 +1171,9 @@ bool same_image(Texture* a, Texture* b) { return a == b || (a && b && a->gpu && 
 // without one.
 bool g_vp_centered = false;
 
+// The colour targets of the open pass that a subtracting draw may have left below 0 (cut_negative_light)
+uint32_t g_subtracted_slots = 0;
+
 void split_maybe();   // [nvn] split_draws, defined after end_pass
 
 bool end_pass(bool to_pass = false) {
@@ -1198,6 +1201,13 @@ bool end_pass(bool to_pass = false) {
         char vb[128];
         std::snprintf(vb, sizeof vb, "gv:%s", b);
         ft::mark(vb, static_cast<uint32_t>(std::min<uint64_t>(g_pass_verts, 0xffffffffull)));
+    }
+    if (g_subtracted_slots) {
+        wait_for_all_writes();
+        for (uint32_t i = 0; i < P.ncolor; ++i)
+            if (g_subtracted_slots >> i & 1u) cut_negative_light(*F, P.color[i].tex);
+        g_subtracted_slots = 0;
+        g_pass_unsafe = true;
     }
     bool barrier_emitted = false;
     if (to_pass && g_tracked && !g_pass_unsafe) {
@@ -1318,6 +1328,27 @@ bool targets_match() {
     return P.depth == make_target(S.depth_tex.get(), S.depth_view, S.depth_has_view);
 }
 
+// [hdr] scene_precision = full: a target with the scene's light (R11G11B10F) gets 16 bits a colour. Not one the game's CPU reads.
+bool wants_full_precision(const Texture& t) {
+    const bool is_scene_light = extras::hdr_scene_in_full_precision() && t.fmt && t.fmt->vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    if (!is_scene_light) return false;
+    const bool is_single_texel = t.b.width == 1 && t.b.height == 1;
+    return !is_single_texel && !texture_is_cpu_readable_rt(t);
+}
+
+// The targets with the scene's light in 16 bits that this draw blends with `equation`
+uint32_t find_slots_blended_with(int equation) {
+    if (!extras::hdr_scene_in_full_precision()) return 0;
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < S.ncolor; ++i) {
+        const bool is_blended = S.color.blend_enable_mask >> i & 1u;
+        if (!is_blended || S.blend[i].eq_rgb != equation || !S.color_tex[i]) continue;
+        const bool is_kept_finer = wants_full_precision(*S.color_tex[i]) && tex_vk_format(S.color_tex[i].get()) == VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (is_kept_finer) slots |= 1u << i;
+    }
+    return slots;
+}
+
 // The current render targets get their images (scaled when they qualify, tex_gpu_attachment). With `fix` (no pass open), as Ryujinx does
 // when it binds render targets: a target whose image was made unscaled (first used another way) is scaled now, and the targets of one
 // pass are brought to one scale (the lowest when one of them cannot be scaled). Returns the scale of the targets.
@@ -1333,6 +1364,7 @@ float attach_targets(bool fix) {
             const float want = tex_scale_wanted(ts[i]);
             if (want != tex_scale(ts[i])) tex_rescale(ts[i], *F, want, "used as a render target");
             if (ts[i]->is_display && extras::hdr_highlights_kept()) tex_promote_float(ts[i], *F, "the window");   // the game's highlights above 1
+            if (wants_full_precision(*ts[i])) tex_promote_float(ts[i], *F, "full scene precision");
         }
         const float sc = tex_scale(ts[i]);
         lo = lo == 0.0f ? sc : std::min(lo, sc);
@@ -3889,6 +3921,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             if (b.nvn.source == NvnSource::OrderedTarget) {
                 ViewRequest whole;
                 whole.level_count = whole.layer_count = 1;
+                whole.is_storage = true;
                 ii.imageView = tex_sampled_view(g_ordered_targets[b.nvn.index], whole);
                 if (use_tpl) {
                     tpl_slots[tpl_idx++].img = ii;
@@ -3923,6 +3956,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             if (r.tex && tex_gpu(r.tex) && tex_has_storage(r.tex)) {
                 ViewRequest q = make_request(b, r);
                 q.swizzle = {};
+                q.is_storage = true;
                 if (shader_fmt != VK_FORMAT_UNDEFINED) q.format = shader_fmt;
                 q.format = tex_storage_format(r.tex, q.format);
                 ii.imageView = tex_sampled_view(r.tex, q);
@@ -4460,6 +4494,8 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.blend_op_a[i] = b.eq_a ? vk_blend_op(b.eq_a) : VK_BLEND_OP_ADD;
         key.write_mask[i] = S.chmask.mask[i] & 0xf;
         if (P.color_fmt[i] == VK_FORMAT_UNDEFINED) key.write_mask[i] = 0;
+        const bool is_kept_finer = P.color_fmt[i] == VK_FORMAT_R16G16B16A16_SFLOAT && i < S.ncolor && S.color_tex[i] && wants_full_precision(*S.color_tex[i]);
+        if (is_kept_finer) key.cut_negative |= static_cast<uint8_t>(1u << i);
         auto uses_src1 = [](VkBlendFactor f) {
             return f == VK_BLEND_FACTOR_SRC1_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR || f == VK_BLEND_FACTOR_SRC1_ALPHA ||
                    f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
@@ -4523,6 +4559,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.stage[1] = nullptr;
         key.uint_samplers = 0;
         key.sdr_tone_map = 0;
+        key.cut_negative = 0;
     }
     clear_unused_blends(key);
     return true;
@@ -5758,6 +5795,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     const bool writes_memory = g_prog_writes || g_xfb_active;
     if (writes_memory && g_owes_barrier) end_pass();
+    const uint32_t lowered_slots = find_slots_blended_with(NVN_BLEND_EQUATION_REVERSE_SUB);
+    const uint32_t inverted_slots = find_slots_blended_with(NVN_BLEND_EQUATION_SUB);
+    const bool needs_cut_first = g_subtracted_slots & ~lowered_slots;       // several draws in a row that lower a target end at the same 0
+    if (needs_cut_first) end_pass();
     if (g_fb_seen || (g_dirty & (kDesc | kPipe))) feedback_prepare(*pl);
     if (!g_fb_valid.empty()) {
         for (uint32_t i = 0; i < S.ncolor; ++i) {
@@ -5786,6 +5827,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         return false;
     }
     if (writes_memory) g_pass_unsafe = true;
+    g_subtracted_slots |= lowered_slots | inverted_slots;
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
     if (g_draw_uint_samplers != (g_pipe_key_valid ? g_pipe_key.uint_samplers : 0ull)) g_dirty |= kPipe;
@@ -6096,6 +6138,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (rs_on()) {   // census of draws the scissor leaves no pixels for: scissor_rect already clamps to the pass extent
         const VkRect2D sc = S.nsc ? scissor_rect(S.sc[0]) : VkRect2D{{0, 0}, P.extent};
         if (sc.extent.width == 0 || sc.extent.height == 0) ++g_rs.culled;
+    }
+    if (pl->push_stages & VK_SHADER_STAGE_FRAGMENT_BIT) {   // XC3's tone map in HDR (extras/hdr_tonemap_patch.h)
+        const float highlight_strength = static_cast<float>(extras::settings().hdr.highlight_strength);
+        vkCmdPushConstants(F->cb, pl->layout, pl->push_stages, 0, sizeof highlight_strength, &highlight_strength);
     }
     if (pl->push_bytes && g_gen_tcs) {
         // the pass-through control shader's tessellation levels (NVN's fixed SetInner/OuterTessellationLevels), every draw: cheap, and
@@ -7084,7 +7130,8 @@ bool is_plain_target(uint32_t attachment, const TexResolved& read) {
     const bool has_plain_view = !read.has_view || (!read.view.has_swizzle && (!read.view.has_format || format_info(read.view.format) == target.fmt));
     const bool is_attached_plainly = !S.color_has_view[attachment] || !S.color_view[attachment].has_format || format_info(S.color_view[attachment].format) == target.fmt;
     const bool is_fully_written = (S.chmask.mask[attachment] & 0xfu) == 0xfu;
-    return is_single_image && has_plain_view && is_attached_plainly && is_fully_written && target.fmt && !target.fmt->srgb;
+    const bool has_game_format = !wants_full_precision(target);   // the copy would get negative light and an alpha the game's format has not
+    return is_single_image && has_plain_view && is_attached_plainly && is_fully_written && has_game_format && target.fmt && !target.fmt->srgb;
 }
 
 // The textures the fragment shader samples that are colour targets of this draw. Empty as well when one of them can't be ordered.
@@ -8274,6 +8321,11 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         }
     }
     if (!t || !tex_gpu(t)) return;
+    const bool is_kept_finer = tex_vk_format(t) == VK_FORMAT_R16G16B16A16_SFLOAT && t->fmt && t->fmt->bytes != 8;
+    if (is_kept_finer) {
+        log_once("copy-buf-tex-finer", "a copy between a buffer and a texture kept in 16 bits a colour is skipped: the buffer has the game's format");
+        return;
+    }
     end_pass();
     if (tex_scale(t) != 1.0f) {
         static int logged = 0;

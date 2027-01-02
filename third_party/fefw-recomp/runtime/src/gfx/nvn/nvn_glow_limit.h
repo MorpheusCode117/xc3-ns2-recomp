@@ -12,4 +12,7 @@ bool glow_is_ready(Texture* t);                   // replay, before a draw into 
 void glow_limit(Frame& f, Texture* scene);
 void glow_keep_white(Frame& f, Texture* white);   // at the tone map, with no pass open: its 1x1 white level, for the next frame
 
+// A draw that subtracts light stops at 0 in R11G11B10F. In a scene kept in float16 this pass does it, with no pass open.
+void cut_negative_light(Frame& f, Texture* scene);
+
 }  // namespace nxrt::nvn::be::gpu

@@ -56,11 +56,11 @@ SliderHint hint_paper_white(double nits) {
     return tag("bright room", "明亮房间");
 }
 
-SliderHint hint_boost(double v) {
-    if (v < 0.05) return tag("like Accurate", "与「准确」相同");
-    if (v < 0.5) return tag("gentle", "柔和");
-    if (v <= 1.05) return tag("strong", "强烈");
-    return tag("very strong", "非常强烈");
+SliderHint hint_highlight_strength(double v) {
+    if (v < 0.05) return tag("like SDR", "与 SDR 相同");
+    if (v <= 0.75) return tag("calm", "柔和");
+    if (v < 0.95) return tag("strong", "较强");
+    return tag("full", "完全");
 }
 
 SliderHint hint_ui_white(double nits, double paper_nits) {

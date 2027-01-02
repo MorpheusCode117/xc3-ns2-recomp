@@ -275,7 +275,8 @@ struct ShaderInfo {
     bool masks_known = false;
     uint64_t dynamic_uniforms = 0, written_storage = 0;
     // A generated stage that reads push constants (the pass-through tessellation control shader: its levels), bytes from offset 0; the
-    // program's pipeline layout then has that range for this stage. 0 = none (every translated shader).
+    // program's pipeline layout then has that range for this stage. 0 = none (every translated shader; prog_layout adds the range of XC3's
+    // tone map in HDR).
     uint32_t push_bytes = 0;
     // [nvn] spv_hot (ShaderCache::hot_poll): the .spv file's write time that `spirv` was last read from, and how many times the words were
     // replaced while the game ran. 0 = these words did not come from a hot_poll read (the preload pack, or the file as load() found it), so a

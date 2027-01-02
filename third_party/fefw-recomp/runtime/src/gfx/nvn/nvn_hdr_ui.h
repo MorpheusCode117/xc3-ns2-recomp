@@ -9,6 +9,7 @@ namespace nxrt::nvn::be::gpu {
 
 struct HdrUiFrame {
     VkImageView scene = VK_NULL_HANDLE;   // the scene before the UI (SHADER_READ_ONLY_OPTIMAL), null when this frame has none
+    bool knows_scene = false;             // scene holds it, or no UI was drawn and the picture is the scene alone
     float ui_scale = 1.0f;                // the UI's brightness over paper white
 };
 

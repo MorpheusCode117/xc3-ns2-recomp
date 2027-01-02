@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// nxrt::extras::spirv_hdr_tonemap_scene (hdr_tonemap_patch.h) against Xenoblade Chronicles: Definitive Edition's shader cache. The shaders are game-derived data:
+// nxrt::extras::spirv_hdr_tonemap_scene (hdr_tonemap_patch.h) against Xenoblade Chronicles 3's shader cache (Switch 2 Edition, 3.0.0). The shaders are game-derived data:
 // they are read at run time from the folder in NXTEST_XC3_SPIRV (a shader_cache/spirv folder) and never copied into the repository. The cases
 // skip when it is not set.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -23,11 +25,11 @@ namespace fs = std::filesystem;
 namespace hdr = nxrt::extras;
 
 const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
-const char* kToneMap = "9b73d3e9a467d01a.spv";   // the tone-map pass (LUT grade, clamp at 1)
-const char* kToneMapNoDepth = "bf9de56bc2edcf37.spv";   // the same without the depth write
-const char* kFieldToneMap = "8ebbfb88f749b1c8.spv";     // the field's: two volumes blended by depth
-const char* kFieldToneMap2 = "fc98f9a31ceeadc3.spv";    // its other variant
-const char* const kAll[] = {kToneMap, kToneMapNoDepth, kFieldToneMap, kFieldToneMap2};
+const char* kToneMap = "00c06f6077aeb1be.spv";   // one grading volume, no fade
+// the same without the depth write, with a fade, and with two volumes blended by depth
+const char* const kAll[] = {kToneMap, "4c604135e65140d7.spv", "aa1a548eb01987f5.spv", "01dc4d7a9f531357.spv", "a73fabb06a7cfe40.spv", "3da235fb57c2981f.spv",
+                            "5af0e3904ef8ae5c.spv", "db35b97096b33a0f.spv"};
+const char* const kFaded[] = {"aa1a548eb01987f5.spv", "01dc4d7a9f531357.spv", "5af0e3904ef8ae5c.spv", "db35b97096b33a0f.spv"};
 
 fs::path spv_dir() {
     const char* d = std::getenv("NXTEST_XC3_SPIRV");
@@ -80,16 +82,17 @@ NXTEST(patches_both_tone_maps_into_valid_modules) {
             return;
         }
         CHECK(hdr::spirv_hdr_tonemap_scene(in, out));
-        CHECK(out.size() > in.size() && out.size() < in.size() + 400);
+        CHECK(out.size() > in.size() && out.size() < in.size() + 500);
         for (size_t i = 0; i < 5 && out.size() >= 5; ++i)
             if (i != 3) CHECK_EQ(out[i], in[i]);
         CHECK(out[3] > in[3]);
-        // no new stores or samples: each volume sample is read at another coordinate and scaled
+        // the game's shader as it is, then each of the three colour channels is scaled once
         printf("hdr_tonemap_scene: %s patched (%zu -> %zu words)\n", name, in.size(), out.size());
-        CHECK_EQ(count_op(out, 62), count_op(in, 62));
+        CHECK_EQ(count_op(out, 62), count_op(in, 62) + 3);
         CHECK_EQ(count_op(out, 87), count_op(in, 87));
-        const int scaled = count_op(out, 142) - count_op(in, 142);
-        CHECK(scaled == 1 || scaled == 2);
+        const bool is_faded = std::any_of(std::begin(kFaded), std::end(kFaded), [name](const char* faded) { return std::string(faded) == name; });
+        CHECK_EQ(count_op(out, 12, 81), count_op(in, 12, 81) + (is_faded ? 2 : 1));
+        CHECK_EQ(count_op(out, 72), count_op(in, 72) + 1);   // the push constant with the highlights' strength
         // the other tone-map patches leave it alone
         std::vector<uint32_t> other;
         CHECK(!hdr::spirv_hdr_tonemap(in, other));
@@ -128,8 +131,8 @@ NXTEST(only_the_tone_map_matches_in_the_cache) {
     printf("hdr_tonemap_scene: %zu of %d cache shaders matched\n", hits.size(), tried);
     for (const std::string& h : hits) printf("  %s\n", h.c_str());
     CHECK(tried > 1000);
-    CHECK_EQ(hits.size(), static_cast<size_t>(4));
-    for (const std::string& h : hits) CHECK(h == kToneMap || h == kToneMapNoDepth || h == kFieldToneMap || h == kFieldToneMap2);
+    CHECK_EQ(hits.size(), std::size(kAll));
+    for (const std::string& h : hits) CHECK(std::find(std::begin(kAll), std::end(kAll), h) != std::end(kAll));
 }
 
 NXTEST(rejects_broken_input) {

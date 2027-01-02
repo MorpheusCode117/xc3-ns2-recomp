@@ -44,6 +44,7 @@ HdrUiFrame hdr_ui_frame(Texture* presented, Frame& f, bool again, const extras::
     r.ui_scale = split.ui_scale;
     if (!wanted) return r;
     r.scene = hudless_view(presented, f, again);
+    r.knows_scene = r.scene || !hudless_copy_failed(again);   // no copy: no UI was drawn
     if (!again) note_frame(r.scene != VK_NULL_HANDLE);
     return r;
 }

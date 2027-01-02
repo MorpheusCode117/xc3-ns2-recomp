@@ -22,6 +22,7 @@ struct State {
     TrackedImage* shown = nullptr;     // the copy the last present used (kept for repeated presents)
     bool want_frame = false, want_always = false;
     bool frame_failed = false;         // a capture failed this frame: no other draw of it is copied
+    bool shown_failed = false;         // the same for the last picture presented (kept for repeated presents)
     bool failed = false;               // the copy image could not be made: no more captures for want_always
     bool scene_drawn = false;          // true once the 3D scene upscaler wrote the window target this frame
     bool scene_graded = false;         // true once the game's tone map drew this frame
@@ -110,6 +111,7 @@ bool hudless_is_window_texture(Texture* t) { return is_window_texture(st(), t); 
 void hudless_note_scene_drawn() { st().scene_drawn = true; }
 bool hudless_scene_drawn_this_frame() { return st().scene_drawn; }
 void hudless_note_graded_scene() { st().scene_graded = true; }
+bool hudless_copy_failed(bool again) { return st().failed || (again ? st().shown_failed : st().frame_failed); }
 bool hudless_has_graded_scene(bool again) { return again ? st().shown_graded : st().scene_graded; }
 bool hudless_pillarbox_cleared() { return st().pillarbox_cleared; }
 void hudless_mark_pillarbox_cleared() { st().pillarbox_cleared = true; }
@@ -167,6 +169,7 @@ void hudless_end_present(Window* w, bool again) {
     if (!again) {
         s.scene_drawn = false;
         s.shown_graded = s.scene_graded;
+        s.shown_failed = s.frame_failed;
         s.scene_graded = false;
         s.pillarbox_cleared = false;
     }

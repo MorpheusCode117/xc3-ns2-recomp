@@ -83,6 +83,15 @@ bool hdr_tonemap_patched(const std::string& hash) {
 
 bool hdr_highlights_kept() { return g_kept.load(std::memory_order_relaxed) && hdr_scene_active(); }
 
+bool hdr_scene_in_full_precision() {
+    static const bool on = [] {
+        const bool is_full = hdr_scene_active() && settings().hdr.scene_precision == ScenePrecision::Full;
+        NXLOG_I("hdr", "scene precision: %s", is_full ? "full" : "limited");
+        return is_full;
+    }();
+    return on;
+}
+
 bool hdr_is_tonemap(const std::string& hash, const std::function<std::vector<uint32_t>()>& read_words) {
     static std::mutex mu;
     static std::map<std::string, bool> cache;

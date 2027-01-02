@@ -12,17 +12,20 @@ namespace {
 
 enum : uint32_t {
     kOpExtInstImport = 11, kOpExtInst = 12, kOpEntryPoint = 15, kOpTypeInt = 21, kOpTypeFloat = 22, kOpTypeVector = 23, kOpTypeImage = 25,
-    kOpTypeSampledImage = 27, kOpTypePointer = 32, kOpConstant = 43, kOpFunction = 54, kOpFunctionEnd = 56, kOpVariable = 59, kOpLoad = 61,
-    kOpStore = 62, kOpAccessChain = 65, kOpDecorate = 71, kOpCompositeConstruct = 80, kOpImageSampleImplicitLod = 87, kOpFAdd = 129, kOpFSub = 131,
-    kOpFMul = 133, kOpFDiv = 136, kOpVectorTimesScalar = 142, kOpCompositeExtract = 81, kOpLabel = 248, kOpReturn = 253,
-    kGlslFract = 10, kGlslPow = 26, kGlslExp2 = 29, kGlslLog2 = 30, kGlslFMin = 37, kGlslFMax = 40, kGlslFClamp = 43, kGlslFma = 50,
-    kExecFragment = 4, kDim3D = 2, kDecBuiltIn = 11, kDecLocation = 30, kBuiltInFragCoord = 15, kScInput = 1, kScOutput = 3,
+    kOpTypeSampledImage = 27, kOpTypeStruct = 30, kOpTypePointer = 32, kOpConstant = 43, kOpFunction = 54, kOpFunctionEnd = 56, kOpVariable = 59, kOpLoad = 61,
+    kOpStore = 62, kOpAccessChain = 65, kOpDecorate = 71, kOpMemberDecorate = 72, kOpCompositeConstruct = 80, kOpImageSampleImplicitLod = 87, kOpFAdd = 129, kOpFSub = 131,
+    kOpFMul = 133, kOpFDiv = 136, kOpCompositeExtract = 81, kOpLabel = 248, kOpReturn = 253,
+    kGlslFract = 10, kGlslPow = 26, kGlslExp2 = 29, kGlslLog2 = 30, kGlslFMin = 37, kGlslFMax = 40, kGlslFClamp = 43, kGlslFma = 50, kGlslNClamp = 81,
+    kExecFragment = 4, kDim3D = 2, kDecBuiltIn = 11, kDecLocation = 30, kBuiltInFragCoord = 15, kScInput = 1, kScOutput = 3, kScPushConstant = 9,
+    kDecBlock = 2, kDecOffset = 35,
 };
 
 struct Inst {
     size_t pos;
     uint32_t op, len;
 };
+
+constexpr float kLuminance[3] = {0.2126f, 0.7152f, 0.0722f};
 
 uint32_t float_bits(float f) {
     uint32_t u;
@@ -130,8 +133,8 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
     if (!cc || cc->op != kOpCompositeConstruct || cc->len != 6) return false;
     // each component back to the shaper: Exp2(Log2(FClamp(x * exposure, 0, 1)) * exponent), x the scene channel
     std::vector<size_t> clamps;
-    struct Channel { uint32_t exposed, offset_a, offset_b; } channels[3] = {};   // the scene channel times the exposure; the inner Fma's product
-    uint32_t lut_scale = 0, lut_bias = 0, shaper_exp = 0;
+    uint32_t exposed[3] = {}, scene[3] = {};   // the scene channel with and without the exposure
+    uint32_t shaper_exp = 0;
     for (int c = 0; c < 3; ++c) {
         const Inst* f = glsl_op(in[cc->pos + 3 + c], kGlslFma, 8);
         // XC3 Switch 1 wraps Exp2 in an inner Fma(sel, d, Exp2(...)); XC3 Switch 2 Edition 3.0.0 feeds Exp2 directly into the LUT Fma.
@@ -150,32 +153,37 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
         const size_t k = static_cast<size_t>(cl - insts.data());
         if (k < fn_begin || k > fn_end) return false;
         clamps.push_back(k);
-        channels[c] = {in[cl->pos + 5], inner ? in[inner->pos + 5] : 0, inner ? in[inner->pos + 6] : 0};
-        if (c == 0) { lut_scale = in[f->pos + 6]; lut_bias = in[f->pos + 7]; shaper_exp = e; }
+        exposed[c] = in[cl->pos + 5];
+        scene[c] = resolve(in[x->pos + 3]);
+        if (c == 0) shaper_exp = e;
     }
     if (clamps[0] == clamps[1] || clamps[1] == clamps[2] || clamps[0] == clamps[2]) return false;
     // one block: the values above are read again at the end of the entry function
-    uint32_t t_v3 = 0;
     int labels = 0;
     for (size_t k = 0; k < insts.size(); ++k) {
-        const uint32_t* w = &in[insts[k].pos];
-        if (insts[k].op == kOpTypeVector && insts[k].len == 4 && w[2] == t_float && w[3] == 3) t_v3 = w[1];
         if (insts[k].op == kOpLabel && k > fn_begin && k < fn_end) ++labels;
     }
-    if (labels != 1 || !t_v3) return false;
+    if (labels != 1) return false;
     for (size_t clamp : clamps)
         if (clamp > volume_samples.front()) return false;
-    // the fade variants clamp again after the volumes: FClamp(Fma(added light, exposure, graded), 0, 1)
-    struct Fade { uint32_t graded, exposure, white; };   // white: the light a fade to white adds; the rest of the added light is the scene's own
-    std::unordered_map<size_t, Fade> fade_clamps;
+    // the fade variants add light after the volumes: FClamp(Fma(Fma(scene, flash, white), exposure, graded), 0, 1)
+    struct Fade { uint32_t sum, graded; } fades[3] = {};
+    uint32_t fade_white = 0, fade_exposure = 0;   // the light a fade to white adds; the rest of the added light is the scene's own
     for (size_t k = volume_samples.front(); k < fn_end; ++k) {
         const uint32_t* w = &in[insts[k].pos];
         const bool is_unit_clamp = insts[k].op == kOpExtInst && insts[k].len == 8 && w[3] == glsl && w[4] == kGlslFClamp && w[6] == c0 && w[7] == c1;
         const Inst* sum = is_unit_clamp ? glsl_op(w[5], kGlslFma, 8) : nullptr;
         const Inst* added = sum ? glsl_op(in[sum->pos + 5], kGlslFma, 8) : nullptr;
         const bool adds_to_graded = added && glsl_op(in[sum->pos + 7], kGlslExp2, 6);
-        if (adds_to_graded) fade_clamps[k] = {in[sum->pos + 7], in[sum->pos + 6], in[added->pos + 7]};
+        if (!adds_to_graded) continue;
+        const uint32_t channel = static_cast<uint32_t>(std::find(scene, scene + 3, resolve(in[added->pos + 5])) - scene);
+        if (channel == 3 || fades[channel].sum) return false;
+        fades[channel] = {w[5], in[sum->pos + 7]};
+        fade_exposure = in[sum->pos + 6];
+        fade_white = in[added->pos + 7];
     }
+    const int faded = static_cast<int>(std::count_if(fades, fades + 3, [](const Fade& f) { return f.sum != 0; }));
+    if (faded != 0 && faded != 3) return false;
 
     // the output: an Output vec4 at Location 0, written per component through Output float pointers
     std::unordered_map<uint32_t, uint32_t> location, int_value;
@@ -221,8 +229,9 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
 
     // new ids
     uint32_t bound = in[3];
-    const uint32_t over = bound++, graded_coord = bound++, cBrightest = bound++;
-    uint32_t gain = 0;
+    const uint32_t cBrightest = bound++, cLeastLight = bound++;
+    const uint32_t t_settings = bound++, p_settings = bound++, p_setting = bound++, settings_var = bound++;   // the strength, a push constant
+    const uint32_t cWeight[3] = {bound++, bound++, bound++};
     const bool new_frag_coord = patch.deband && !frag_coord;
     const uint32_t p_in_v4 = new_frag_coord ? bound++ : 0;
     if (new_frag_coord) frag_coord = bound++;
@@ -285,6 +294,56 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
             emit({ptr, res}, kOpStore);
         }
     };
+    // SDR's picture, brighter where the light it was made from is above white: one factor for the three channels, so the colour is SDR's
+    auto emit_highlights = [&] {
+        uint32_t light[3], shown[3];
+        for (int c = 0; c < 3; ++c) {
+            light[c] = exposed[c];
+            if (faded) {
+                const uint32_t added = bound++, total = bound++;
+                emit({t_float, added, fades[c].sum, fades[c].graded}, kOpFSub);
+                emit({t_float, total, exposed[c], added}, kOpFAdd);
+                light[c] = total;
+            }
+            shown[c] = bound++;
+            ext(shown[c], kGlslFClamp, {light[c], c0, c1});
+        }
+        const auto luminance = [&](const uint32_t (&color)[3]) {
+            const uint32_t red = bound++, red_green = bound++, sum = bound++;
+            emit({t_float, red, color[0], cWeight[0]}, kOpFMul);
+            ext(red_green, kGlslFma, {color[1], cWeight[1], red});
+            ext(sum, kGlslFma, {color[2], cWeight[2], red_green});
+            return sum;
+        };
+        const uint32_t whole = luminance(light), kept = luminance(shown), least = bound++, ratio = bound++;
+        ext(least, kGlslFMax, {kept, cLeastLight});
+        emit({t_float, ratio, whole, least}, kOpFDiv);
+        uint32_t over = bound++;
+        ext(over, kGlslNClamp, {ratio, c1, cBrightest});
+        if (faded) {   // white again as a fade to white covers the picture
+            const uint32_t white = bound++, cover = bound++, left = bound++, above = bound++, rest = bound++;
+            emit({t_float, white, fade_white, fade_exposure}, kOpFMul);
+            ext(cover, kGlslNClamp, {white, c0, c1});   // a white level of 0 gives 0 * infinity
+            emit({t_float, left, c1, cover}, kOpFSub);
+            emit({t_float, above, over, c1}, kOpFSub);
+            ext(rest, kGlslFma, {above, left, c1});
+            over = rest;
+        }
+        const uint32_t strength_ptr = bound++, strength = bound++, stops = bound++, calm = bound++, scaled = bound++, gain = bound++;
+        emit({p_setting, strength_ptr, settings_var, idx[0]}, kOpAccessChain);
+        emit({t_float, strength, strength_ptr}, kOpLoad);
+        ext(stops, kGlslLog2, {over});
+        emit({t_float, calm, stops, strength}, kOpFMul);
+        emit({t_float, scaled, calm, shaper_exp}, kOpFMul);
+        ext(gain, kGlslExp2, {scaled});
+        for (int c = 0; c < 3; ++c) {
+            const uint32_t ptr = bound++, written = bound++, lit = bound++;
+            emit({p_out_f, ptr, out_var, idx[c]}, kOpAccessChain);
+            emit({t_float, written, ptr}, kOpLoad);
+            emit({t_float, lit, written, gain}, kOpFMul);
+            emit({ptr, lit}, kOpStore);
+        }
+    };
     std::vector<uint32_t> interface_add;
     if (patch.deband) {   // an Input is listed in every version: a FragCoord the module declares but never read may be missing there
         const Inst& entry = insts[entry_inst];
@@ -304,8 +363,21 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
             continue;
         }
         if (k == first_decorate && new_frag_coord) emit({frag_coord, kDecBuiltIn, kBuiltInFragCoord}, kOpDecorate);
+        if (k == first_decorate && patch.highlights) {
+            emit({t_settings, kDecBlock}, kOpDecorate);
+            emit({t_settings, 0, kDecOffset, 0}, kOpMemberDecorate);
+        }
         if (k == first_fn) {   // globals: the brightest light kept (a white level of 0 gives infinity), the noise's constants and input
-            if (patch.highlights) emit({t_float, cBrightest, float_bits(1024.0f)}, kOpConstant);
+            if (patch.highlights) {
+                emit({t_float, cBrightest, float_bits(1024.0f)}, kOpConstant);
+                // a channel above 1 alone gives at least blue's weight, so the limit only keeps black from 0 / 0
+                emit({t_float, cLeastLight, float_bits(0.0721f)}, kOpConstant);
+                emit({t_settings, t_float}, kOpTypeStruct);
+                emit({p_settings, kScPushConstant, t_settings}, kOpTypePointer);
+                emit({p_setting, kScPushConstant, t_float}, kOpTypePointer);
+                emit({p_settings, settings_var, kScPushConstant}, kOpVariable);
+                for (int c = 0; c < 3; ++c) emit({t_float, cWeight[c], float_bits(kLuminance[c])}, kOpConstant);
+            }
             if (patch.deband) {
                 for (const auto& c : noise_consts) emit({t_float, c.id, float_bits(c.v)}, kOpConstant);
                 if (new_frag_coord) {
@@ -314,65 +386,9 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
                 }
             }
         }
-        if (n.op == kOpReturn && k > fn_begin && k < fn_end && patch.deband) emit_deband();
-        if (!patch.highlights) {
-            copy();
-            continue;
-        }
-        if (k == volume_samples.front()) {
-            // over = the largest scene channel, at least 1 (the game's white). The volumes are read at the colour divided by it, so they grade
-            // the hue the scene has instead of three clipped channels.
-            const uint32_t red_green = bound++, largest = bound++, inverse = bound++;
-            ext(red_green, kGlslFMax, {channels[0].exposed, channels[1].exposed});
-            ext(largest, kGlslFMax, {red_green, channels[2].exposed});
-            ext(over, kGlslFClamp, {largest, c1, cBrightest});
-            emit({t_float, inverse, c1, over}, kOpFDiv);
-            const auto shape = [&](uint32_t value) {
-                const uint32_t log = bound++, scaled = bound++, shaped = bound++;
-                ext(log, kGlslLog2, {value});
-                emit({t_float, scaled, log, shaper_exp}, kOpFMul);
-                ext(shaped, kGlslExp2, {scaled});
-                return shaped;
-            };
-            uint32_t parts[3];
-            for (int c = 0; c < 3; ++c) {
-                const uint32_t scaled = bound++, clamped = bound++;
-                emit({t_float, scaled, channels[c].exposed, inverse}, kOpFMul);
-                ext(clamped, kGlslFClamp, {scaled, c0, c1});
-                uint32_t shaped = shape(clamped);
-                if (channels[c].offset_a) {
-                    const uint32_t moved = bound++;
-                    ext(moved, kGlslFma, {channels[c].offset_a, channels[c].offset_b, shaped});
-                    shaped = moved;
-                }
-                parts[c] = bound++;
-                ext(parts[c], kGlslFma, {shaped, lut_scale, lut_bias});
-            }
-            emit({t_v3, graded_coord, parts[0], parts[1], parts[2]}, kOpCompositeConstruct);
-            gain = shape(over);
-        }
-        const bool is_volume_sample = std::find(volume_samples.begin(), volume_samples.end(), k) != volume_samples.end();
-        if (is_volume_sample) {   // the graded colour gets the light above white back, display-encoded like the colour
-            const uint32_t type = in[n.pos + 1], result = in[n.pos + 2], sampled = bound++;
-            copy();
-            const size_t at = out.size() - n.len;
-            out[at + 2] = sampled;
-            out[at + 4] = graded_coord;
-            emit({type, result, sampled, gain}, kOpVectorTimesScalar);
-            continue;
-        }
-        const auto fade = fade_clamps.find(k);
-        if (fade != fade_clamps.end()) {   // the limit is the light the pixel has, a flash included, and white again as a fade to white covers it
-            const uint32_t sum = in[n.pos + 5], added = bound++, white = bound++, flash = bound++, cover = bound++, left = bound++, light = bound++, limit = bound++;
-            emit({t_float, added, sum, fade->second.graded}, kOpFSub);
-            emit({t_float, white, fade->second.white, fade->second.exposure}, kOpFMul);
-            emit({t_float, flash, added, white}, kOpFSub);
-            ext(cover, kGlslFClamp, {white, c0, c1});
-            emit({t_float, left, c1, cover}, kOpFSub);
-            ext(light, kGlslFma, {over, left, flash});
-            ext(limit, kGlslFClamp, {light, c1, cBrightest});
-            ext(in[n.pos + 2], kGlslFClamp, {sum, c0, limit});
-            continue;
+        if (n.op == kOpReturn && k > fn_begin && k < fn_end) {
+            if (patch.highlights) emit_highlights();
+            if (patch.deband) emit_deband();
         }
         copy();
     }

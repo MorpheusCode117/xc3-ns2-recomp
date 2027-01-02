@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Glowing materials on HDR output (nvn_glow_limit.h).
+// Full-screen passes over the scene's light: glowing materials on HDR output and negative light (nvn_glow_limit.h).
 #include "nvn_glow_limit.h"
 
 #include "nvn_hudless.h"
@@ -24,6 +24,8 @@ struct State {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     bool failed = false;
+    VkPipeline cut = VK_NULL_HANDLE;
+    bool has_no_cut = false;
 };
 
 State& st() {
@@ -58,9 +60,26 @@ bool make_layouts(State& s) {
     return true;
 }
 
-// A full-screen triangle that multiplies the scene by the shader's colour
-VkPipeline make_pipeline(const State& s) {
-    const VkShaderModule vertex = make_module(kOutVert, sizeof kOutVert), fragment = make_module(kGlowLimitFrag, sizeof kGlowLimitFrag);
+VkPipelineColorBlendAttachmentState multiply_by_shader() {
+    VkPipelineColorBlendAttachmentState multiply = {};
+    multiply.blendEnable = VK_TRUE;
+    multiply.srcColorBlendFactor = multiply.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    multiply.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+    multiply.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    multiply.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    return multiply;
+}
+
+VkPipelineColorBlendAttachmentState keep_larger() {
+    VkPipelineColorBlendAttachmentState larger = multiply_by_shader();
+    larger.srcColorBlendFactor = larger.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    larger.colorBlendOp = VK_BLEND_OP_MAX;
+    return larger;
+}
+
+// A full-screen triangle whose colour is blended with the scene
+VkPipeline make_pipeline(const State& s, VkFormat format, VkShaderModule fragment, const VkPipelineColorBlendAttachmentState& blending) {
+    const VkShaderModule vertex = make_module(kOutVert, sizeof kOutVert);
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = vertex;
@@ -77,22 +96,16 @@ VkPipeline make_pipeline(const State& s) {
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo samples = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkPipelineColorBlendAttachmentState multiply = {};
-    multiply.blendEnable = VK_TRUE;
-    multiply.srcColorBlendFactor = multiply.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-    multiply.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
-    multiply.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    multiply.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
     VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blend.attachmentCount = 1;
-    blend.pAttachments = &multiply;
+    blend.pAttachments = &blending;
     const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dynamic_states;
     VkPipelineRenderingCreateInfo rendering = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachmentFormats = &s.format;
+    rendering.pColorAttachmentFormats = &format;
     VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rendering};
     info.stageCount = 2;
     info.pStages = stages;
@@ -115,8 +128,35 @@ bool ensure_pipeline(State& s, VkFormat format) {
     if (s.pipeline && s.format == format) return true;
     if (s.pipeline || !device().features().push_descriptor) return false;   // the scene keeps its format
     s.format = format;
-    if (make_layouts(s)) s.pipeline = make_pipeline(s);
+    if (s.layout || make_layouts(s)) s.pipeline = make_pipeline(s, format, make_module(kGlowLimitFrag, sizeof kGlowLimitFrag), multiply_by_shader());
     return s.pipeline != VK_NULL_HANDLE;
+}
+
+bool ensure_cut(State& s) {
+    if (s.cut) return true;
+    if (s.has_no_cut || !device().features().push_descriptor) return false;
+    if (s.layout || make_layouts(s)) s.cut = make_pipeline(s, VK_FORMAT_R16G16B16A16_SFLOAT, make_module(kNoLightFrag, sizeof kNoLightFrag), keep_larger());
+    s.has_no_cut = s.cut == VK_NULL_HANDLE;
+    return !s.has_no_cut;
+}
+
+// Opens a pass over the whole scene, which is in the colour attachment layout
+void begin_scene_pass(Frame& f, VkImageView target, VkExtent3D size, VkPipeline pipeline) {
+    VkRenderingAttachmentInfo attachment = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    attachment.imageView = target;
+    attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea = {{0, 0}, {size.width, size.height}};
+    rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &attachment;
+    vkCmdBeginRendering(f.cb, &rendering);
+    vkCmdBindPipeline(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    const VkViewport viewport = {0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height), 0.0f, 1.0f};
+    vkCmdSetViewport(f.cb, 0, 1, &viewport);
+    vkCmdSetScissor(f.cb, 0, 1, &rendering.renderArea);
 }
 
 // from: in the transfer source layout, to: in the transfer destination layout; leaves `to` readable by shaders
@@ -141,7 +181,8 @@ void start_frame_if_new(State& s) {
 void glow_note_material_target(Texture* t) {
     State& s = st();
     start_frame_if_new(s);
-    if (s.target != t && !s.done && t && tex_vk_format(t) == VK_FORMAT_B10G11R11_UFLOAT_PACK32) s.target = t;
+    const bool is_scene_light = t && t->fmt && t->fmt->vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32;   // the game's format: the image can have more bits
+    if (s.target != t && !s.done && is_scene_light) s.target = t;
 }
 
 bool glow_is_ready(Texture* t) {
@@ -178,18 +219,7 @@ void glow_limit(Frame& f, Texture* scene) {
     const VkImageView target = tex_attachment_view(scene, 0, 0, 1, format);
     if (!target) return;
 
-    VkRenderingAttachmentInfo attachment = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    attachment.imageView = target;
-    attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    VkRenderingInfo rendering = {VK_STRUCTURE_TYPE_RENDERING_INFO};
-    rendering.renderArea = {{0, 0}, {size.width, size.height}};
-    rendering.layerCount = 1;
-    rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachments = &attachment;
-    vkCmdBeginRendering(f.cb, &rendering);
-    vkCmdBindPipeline(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipeline);
+    begin_scene_pass(f, target, size, s.pipeline);
     const VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, s.copy.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {VK_NULL_HANDLE, s.white.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet writes[2] = {};
     for (uint32_t i = 0; i < 2; ++i) {
@@ -200,9 +230,17 @@ void glow_limit(Frame& f, Texture* scene) {
         writes[i].pImageInfo = &images[i];
     }
     vkCmdPushDescriptorSetKHR(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, 0, 2, writes);
-    const VkViewport viewport = {0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height), 0.0f, 1.0f};
-    vkCmdSetViewport(f.cb, 0, 1, &viewport);
-    vkCmdSetScissor(f.cb, 0, 1, &rendering.renderArea);
+    vkCmdDraw(f.cb, 3, 1, 0, 0);
+    vkCmdEndRendering(f.cb);
+}
+
+void cut_negative_light(Frame& f, Texture* scene) {
+    State& s = st();
+    if (!ensure_cut(s)) return;
+    tex_transition(scene, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const VkImageView target = tex_attachment_view(scene, 0, 0, 1, VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (!target) return;
+    begin_scene_pass(f, target, tex_image_extent(scene, 0), s.cut);
     vkCmdDraw(f.cb, 3, 1, 0, 0);
     vkCmdEndRendering(f.cb);
 }

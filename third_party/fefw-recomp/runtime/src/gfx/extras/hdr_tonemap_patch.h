@@ -32,9 +32,10 @@ bool spirv_hdr_tonemap_lut(const std::vector<uint32_t>& in, float peak_ratio, st
 
 // HDR version of a tone map that clips at white (XC3): the scene colour times the exposure is clamped to [0, 1] per channel, shaped (Log2, scale,
 // Exp2) and graded by one 3D volume, or two mixed by depth, whose output is display-encoded [0, 1]. XC3's volumes end at 1 for a scene value of 1
-// and run close to 1:1 below it, so the clamp is the whole tone map. The HDR version has none: with m the largest channel, at least 1, the volumes
-// grade the colour / m and the result is scaled by m again (display-encoded). Up to white the shader writes what the original writes; above it
-// the scene's own brightness and hue go on, for the output pass to fit to the display. The clamp after a fade gets the same limit.
+// and run close to 1:1 below it, so the clamp is the whole tone map. The HDR version runs the game's shader as it is, so its colour is SDR's, and
+// scales the written colour by one factor: (Y(light) / Y(clamp(light, 0, 1)))^strength in the display code, Y the Rec. 709 luminance and light the
+// exposed scene with what a flash adds. Up to white the shader writes what the original writes; above it only the brightness goes on, for the
+// output pass to fit to the display. A fade to white ends at white. The strength ([hdr] highlight_strength) is the float push constant at offset 0.
 // Matched by structure: a fragment shader with one or two 3D samples at one coordinate whose three components lead back to
 // Exp2(Log2(FClamp(a * b, 0, 1)) * exponent), and a Location 0 vec4 output written per component with alpha 1.0 (the title screen's and the
 // field's passes, with and without a depth write or a fade).

@@ -31,6 +31,8 @@ bool hdr_is_tonemap(const std::string& hash, const std::function<std::vector<uin
 // True once a clipping LUT tone map (XC3) was given its HDR variant ([hdr] keep_highlights): the game's 8-bit post targets after it (the upscaler's
 // output, the window) are then made float16 so the highlights above 1 reach the output pass.
 bool hdr_highlights_kept();
+// [hdr] scene_precision = full as it was at the start, with the HDR scene active: the scene's 11-bit colour targets are made float16.
+bool hdr_scene_in_full_precision();
 // True when the fragment shader with this hash was given an HDR variant (hdr_tonemap_variant).
 bool hdr_tonemap_patched(const std::string& hash);
 
