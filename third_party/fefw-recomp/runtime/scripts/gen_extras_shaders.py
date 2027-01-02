@@ -461,30 +461,15 @@ void main() {
 }
 """
 
-GLOW_LIMIT_FRAG = """#version 460
-#extension GL_EXT_samplerless_texture_functions : require
-// Multiplied onto the scene: 1 where the materials' own glow is at or under white, less above, so that it ends below twice white. Each channel
-// by itself: what was above white stays above it, so the tone map's clamp gives SDR's colour.
-layout(set = 0, binding = 0) uniform texture2D u_glow;    // the glow alone, the size of the scene
-layout(set = 0, binding = 1) uniform texture2D u_white;   // 1x1: the scene value the tone map shows as white
-layout(location = 0) in vec2 v_dst;
-layout(location = 0) out vec4 o_scale;
-
-void main() {
-    vec3 glow = texelFetch(u_glow, ivec2(gl_FragCoord.xy), 0).rgb / max(texelFetch(u_white, ivec2(0), 0).r, 1e-6);
-    vec3 bright = clamp(glow, vec3(1.0), vec3(65504.0));
-    if (!any(greaterThan(bright, vec3(1.0)))) discard;
-    o_scale = vec4((2.0 - 1.0 / bright) / bright, 1.0);
-}
-"""
-
 EFFECT_COMMON = """#version 460
 #extension GL_EXT_samplerless_texture_functions : require
 layout(set = 0, binding = 0) uniform texture2D u_before;   // the scene before the effects, the size of the scene
 layout(set = 0, binding = 1) uniform texture2D u_white;    // 1x1: the scene value the tone map shows as white
 layout(set = 0, binding = 2) uniform texture2D u_scene;    // the scene now
 layout(set = 0, binding = 3) uniform texture2D u_values;   // light of shaders with a value of their own: x times the value, y as it is
-layout(set = 0, binding = 4) uniform texture2D u_around;   // effect_level averaged over blocks
+layout(set = 0, binding = 4) uniform texture2D u_around;   // per block: x effect_level averaged, y the brightest glow
+layout(set = 0, binding = 5) uniform texture2D u_glow;     // the materials' own glow, before the lighting
+layout(set = 0, binding = 6) uniform texture2D u_sharp;    // the scene before depth of field and motion blur
 layout(push_constant) uniform Push {
     float strength;     // exponent of an effect's brightness above white, 1 = unchanged
     float has_values;   // 1 = u_values has the scene's size
@@ -498,7 +483,7 @@ vec3 light_of(texture2D scene, ivec2 pixel, float scale) { return clamp(texelFet
 float effect_level(float added) { return log2(1.0 + added); }
 """
 
-EFFECT_LEVEL_FRAG = EFFECT_COMMON + """// How bright the effects are in each block of 8x8 pixels, from every fourth pixel in staggered rows
+EFFECT_LEVEL_FRAG = EFFECT_COMMON + """// How bright the effects and the glow are in each block of 8x8 pixels, from every fourth pixel in staggered rows
 layout(location = 0) out vec4 o_level;
 
 void main() {
@@ -507,15 +492,18 @@ void main() {
     float scale = exposure();
     float sum = 0.0;
     float count = 0.0;
+    float glow = 0.0;
     for (int y = first.y; y < end.y; y += 2) {
         for (int x = first.x + (y / 2) % 2; x < end.x; x += 2) {
             float whole = dot(light_of(u_scene, ivec2(x, y), scale), LUMINANCE);
             float before = dot(light_of(u_before, ivec2(x, y), scale), LUMINANCE);
+            vec3 bright = light_of(u_glow, ivec2(x, y), scale);
+            glow = max(glow, max(bright.r, max(bright.g, bright.b)));
             sum += effect_level(max(whole - before, 0.0));
             count += 1.0;
         }
     }
-    o_level = vec4(sum / max(count, 1.0));
+    o_level = vec4(sum / max(count, 1.0), glow, 0.0, 0.0);
 }
 """
 
@@ -526,14 +514,20 @@ void main() {
     ivec2 first = ivec2(gl_FragCoord.xy) * pc.block;
     ivec2 end = min(first + pc.block, textureSize(u_around, 0));
     float sum = 0.0;
+    float glow = 0.0;
     for (int y = first.y; y < end.y; ++y) {
-        for (int x = first.x; x < end.x; ++x) sum += texelFetch(u_around, ivec2(x, y), 0).r;
+        for (int x = first.x; x < end.x; ++x) {
+            vec2 level = texelFetch(u_around, ivec2(x, y), 0).rg;
+            sum += level.x;
+            glow = max(glow, level.y);
+        }
     }
-    o_level = vec4(sum / float((end.x - first.x) * (end.y - first.y)));
+    o_level = vec4(sum / float((end.x - first.x) * (end.y - first.y)), glow, 0.0, 0.0);
 }
 """
 
-EFFECT_LIMIT_FRAG = EFFECT_COMMON + """// Multiplied onto the scene: lowers what effects added above white. The tone map cuts each channel at white, so its colour stays SDR's.
+EFFECT_LIMIT_FRAG = EFFECT_COMMON + """// Multiplied onto the scene: lowers glow and what effects added above white. The tone map cuts each channel at white, so its colour stays SDR's.
+// Glow ends below twice white.
 // What is small and stands out from its surroundings (sparks, lightning, blades) gets twice the strength of large effects.
 layout(location = 0) out vec4 o_scale;
 
@@ -542,38 +536,65 @@ vec4 cubic_weights(float t) {
     return w / 6.0;
 }
 
-float level_around(ivec2 pixel) {
+vec2 level_around(ivec2 pixel) {
     vec2 at = (vec2(pixel) + 0.5) / float(pc.block) - 0.5;
     ivec2 cell = ivec2(floor(at));
     vec4 across = cubic_weights(at.x - float(cell.x));
     vec4 down = cubic_weights(at.y - float(cell.y));
     ivec2 last = textureSize(u_around, 0) - 1;
     float sum = 0.0;
+    float glow = 0.0;
     for (int y = 0; y < 4; ++y) {
-        for (int x = 0; x < 4; ++x) sum += across[x] * down[y] * texelFetch(u_around, clamp(cell + ivec2(x, y) - 1, ivec2(0), last), 0).r;
+        for (int x = 0; x < 4; ++x) {
+            vec2 level = texelFetch(u_around, clamp(cell + ivec2(x, y) - 1, ivec2(0), last), 0).rg;
+            sum += across[x] * down[y] * level.x;
+            glow = max(glow, level.y);
+        }
     }
-    return sum;
+    return vec2(sum, glow);
+}
+
+// The glow that is in a pixel before the effects. XC3 smooths characters with up to 3 pixels to each side by then.
+vec3 glow_before_effects(ivec2 pixel, float scale, vec3 before) {
+    ivec2 last = textureSize(u_glow, 0) - 1;
+    vec3 glow = vec3(0.0);
+    for (int i = -3; i <= 3; ++i) {
+        glow = max(glow, light_of(u_glow, clamp(pixel + ivec2(i, 0), ivec2(0), last), scale));
+        glow = max(glow, light_of(u_glow, clamp(pixel + ivec2(0, i), ivec2(0), last), scale));
+    }
+    return min(glow, before);
+}
+
+vec3 limit_glow(vec3 light, vec3 glow) {
+    vec3 bright = max(min(glow, light), vec3(1.0));
+    return light - (bright - 1.0) * (bright - 1.0) / bright;   // bright becomes 2 - 1 / bright
 }
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     float scale = exposure();
-    vec3 light = light_of(u_scene, pixel, scale);
-    bvec3 is_above_white = greaterThan(light, vec3(1.0));
+    vec3 game_light = light_of(u_scene, pixel, scale);
+    bvec3 is_above_white = greaterThan(game_light, vec3(1.0));
     if (!any(is_above_white)) discard;
+    vec3 before = light_of(u_before, pixel, scale);
+    vec3 glow = glow_before_effects(pixel, scale, before);
+    vec3 spread = max(game_light - light_of(u_sharp, pixel, scale), vec3(0.0));
+    vec2 around = level_around(pixel);
+    vec3 light = limit_glow(game_light, glow + min(spread, vec3(around.y)));
     float whole = dot(light, LUMINANCE);
     float kept = dot(min(light, vec3(1.0)), LUMINANCE);
-    float added = whole - dot(light_of(u_before, pixel, scale), LUMINANCE);
-    if (added < 1e-3) discard;   // the sun, the sky and lamps: even a factor just under 1 costs them a step in the scene's format
-    float stands_out = smoothstep(0.45, 0.8, 1.0 - level_around(pixel) / effect_level(added));
+    float added = whole - dot(limit_glow(before, glow), LUMINANCE);
+    if (added < 1e-3 && light == game_light) discard;   // the sun, the sky: even a factor just under 1 costs them a step in the scene's format
+    added = max(added, 1e-3);
+    float stands_out = smoothstep(0.45, 0.8, 1.0 - around.x / effect_level(added));
     vec2 own = pc.has_values > 0.5 ? clamp(texelFetch(u_values, pixel, 0).rg * scale, vec2(0.0), vec2(65504.0)) : vec2(0.0);
     float own_share = min(own.y / added, 1.0);
     float value = mix(1.0 + stands_out, own.x / max(own.y, 1e-6), own_share);
     float limited = clamp(pc.strength * value, 0.0, 1.0);   // 1: as bright as the game's light, never brighter
     float strength = mix(1.0, limited, min(added / whole, 1.0));
-    float ratio = whole / kept;
-    float part = (pow(ratio, strength) - 1.0) / max(ratio - 1.0, 1e-6);
-    o_scale = vec4(mix(vec3(1.0), (1.0 + (light - 1.0) * part) / max(light, vec3(1.0)), is_above_white), 1.0);
+    float ratio = max(whole / kept, 1.0);
+    float part = ratio > 1.0 + 1e-5 ? (pow(ratio, strength) - 1.0) / (ratio - 1.0) : 1.0;
+    o_scale = vec4(mix(vec3(1.0), (1.0 + (light - 1.0) * part) / max(game_light, vec3(1.0)), is_above_white), 1.0);
 }
 """
 
@@ -591,7 +612,6 @@ SHADERS = [
     ("kOutVert", "out_encode.vert", OUT_VERT),
     ("kOutEncodeFrag", "out_encode.frag", OUT_ENCODE_FRAG),
     ("kOverlayCompositeFrag", "overlay_composite.frag", OVERLAY_COMPOSITE_FRAG),
-    ("kGlowLimitFrag", "glow_limit.frag", GLOW_LIMIT_FRAG),
     ("kEffectLevelFrag", "effect_level.frag", EFFECT_LEVEL_FRAG),
     ("kEffectAroundFrag", "effect_around.frag", EFFECT_AROUND_FRAG),
     ("kEffectLimitFrag", "effect_limit.frag", EFFECT_LIMIT_FRAG),
@@ -646,15 +666,11 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 //
 // kNoLightFrag: fragment shader of the pass that cuts negative light (nvn/nvn_glow_limit.cpp). Used with kOutVert, no descriptors.
 //
-// kGlowLimitFrag: fragment shader of the pass that limits materials that glow far above white (nvn/nvn_glow_limit.cpp). Used with kOutVert,
-//   blended as destination * source.
-//   Descriptors: set 0, binding 0 and 1, SAMPLED_IMAGE, fragment stage: the glow (scene size) and the 1x1 white level.
-//
-// kEffectLimitFrag: fragment shader of the pass that limits effects above white (nvn/nvn_glow_limit.cpp). Used with kOutVert, blended as
-//   destination * source.
-//   Descriptors: set 0, bindings 0 to 3, SAMPLED_IMAGE, fragment stage: the scene before the effects, the 1x1 white level, the scene now, and the
-//     values of single shaders (any image when has_values is 0).
-//   Push constants: 8 bytes, VK_SHADER_STAGE_FRAGMENT_BIT: float strength, float has_values.
+// kEffectLevelFrag, kEffectAroundFrag, kEffectLimitFrag: fragment shaders of the passes that limit glowing materials and effects above white
+//   (nvn/nvn_glow_limit.cpp). Used with kOutVert; the last one is blended as destination * source.
+//   Descriptors: set 0, bindings 0 to 6, SAMPLED_IMAGE, fragment stage: the scene before the effects, the 1x1 white level, the scene now, the
+//     values of single shaders (any image when has_values is 0), the averages over blocks, the glow, and the scene before it was blurred.
+//   Push constants: 12 bytes, VK_SHADER_STAGE_FRAGMENT_BIT: float strength, float has_values, int block.
 //
 // kOverlayCompositeFrag: fragment shader that draws the ImGui overlay on an HDR swapchain image. Used with kOutVert.
 //   The overlay was rendered into an RGBA8 UNORM image (cleared to 0), so its texels are premultiplied: (rgb * a, a).

@@ -5439,24 +5439,25 @@ void keep_white_level(const ProgLayout& pl) {
     }
 }
 
-void limit_effects(Texture* scene) {
+void limit_scene(Texture* scene) {
     end_pass();
-    effects_limit(*F, scene, extras::hdr_effect_strength());
+    scene_limit(*F, scene, extras::hdr_effect_strength());
     wait_for_all_writes();
     g_dirty = kAllDirty;
 }
 
-// A scene without the draw that adds the bloom gets its effects limited at the tone map
-void limit_effects_read_by(const ProgLayout& pl) {
+// A scene without the draw that adds the bloom is limited at the tone map
+void limit_scene_read_by(const ProgLayout& pl) {
     for (const BindingDesc& d : pl.bindings) {
         if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
         Texture* t = resolve_texture(d).tex;
-        if (effects_are_drawn_into(t)) return limit_effects(t);
+        if (scene_is_unlimited(t)) return limit_scene(t);
     }
 }
 
 // A draw into the HDR scene after its lighting (nvn_glow_limit.h)
 void prepare_effect_draw() {
+    const auto blurs = [](const std::string& hash) { return hash == "bc83bb2dd682b0b8" || hash == "0fae0e3f73c213f1"; };   // motion blur, depth of field
     const auto adds_bloom = [](const std::string& hash) { return hash == "8032e8a80e362859" || hash == "8500dd062a8b7d5f"; };   // the second one adds another picture too
     Texture* const scene = S.color_tex[0].get();
     const bool is_blended = (S.color.blend_enable_mask & 1u) != 0;
@@ -5467,8 +5468,15 @@ void prepare_effect_draw() {
         g_dirty = kAllDirty;
     }
     const ShaderInfo* const shader = S.stage[kFragment];
-    if (!shader || !effects_are_drawn_into(scene)) return;
-    if (adds_bloom(shader->hash)) return limit_effects(scene);
+    if (!shader || !scene_is_unlimited(scene)) return;
+    if (adds_bloom(shader->hash)) return limit_scene(scene);
+    if (blurs(shader->hash)) {
+        end_pass();
+        scene_keep_sharp(*F, scene);
+        g_dirty = kAllDirty;
+        return;
+    }
+    if (!effects_are_drawn_into(scene)) return;
     const bool can_have_value = is_blended && S.ncolor <= kEffectValueSlot && device().features().dynamic_rendering_unused_attachments;
     if (can_have_value) g_effect_value = extras::hdr_effect_value(shader->hash);
 }
@@ -5484,7 +5492,7 @@ void prepare_graded_scene(const ProgLayout& pl) {
     if (!is_tone_map) return;
     hudless_note_graded_scene();
     if (extras::hdr_shown_as_sdr()) return;
-    limit_effects_read_by(pl);
+    limit_scene_read_by(pl);
     keep_white_level(pl);
     if (!is_narrow) return;
     end_pass();
@@ -5863,7 +5871,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     const bool is_hdr_draw = S.ncolor && extras::hdr_highlights_kept() && !extras::hdr_shown_as_sdr();
     if (is_hdr_draw && glow_is_ready(S.color_tex[0].get())) {
         end_pass();
-        glow_limit(*F, S.color_tex[0].get());
+        glow_keep(*F, S.color_tex[0].get());
         wait_for_all_writes();
         g_dirty = kAllDirty;
     }

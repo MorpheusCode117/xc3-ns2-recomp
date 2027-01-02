@@ -15,7 +15,7 @@ constexpr const char* kTag = "glow";
 
 #include "extras/extras_shaders.inc"
 
-enum class EffectStage : uint8_t { Waiting, SceneIsWhole, Drawing, Limited };
+enum class EffectStage : uint8_t { Waiting, SceneIsWhole, Uncopied, Drawing, Limited };
 
 struct EffectPush {
     float strength;
@@ -23,24 +23,23 @@ struct EffectPush {
     int32_t block;
 };
 
-constexpr uint32_t kBindings = 5;
+constexpr uint32_t kBindings = 7;
 constexpr uint32_t kLevelBlock = 8;   // pixels, kEffectLevelFrag
-constexpr VkFormat kLevelFormat = VK_FORMAT_R16_SFLOAT;
+constexpr VkFormat kLevelFormat = VK_FORMAT_R16G16_SFLOAT;
 
 struct State {
     Texture* target = nullptr;   // the scene texture the materials of this frame write their glow to
     bool done = false;
     uint64_t frame = 0;
-    TrackedImage copy, white;
+    TrackedImage glow, copy, white;
     bool has_white = false;
     EffectStage stage = EffectStage::Waiting;
-    TrackedImage with_effects, values;
-    bool has_values = false;
+    TrackedImage with_effects, values, sharp;
+    bool has_values = false, has_sharp = false;
     TrackedImage level, around;
-    VkPipeline effects = VK_NULL_HANDLE, measure_level = VK_NULL_HANDLE, measure_around = VK_NULL_HANDLE;
+    VkPipeline limit = VK_NULL_HANDLE, measure_level = VK_NULL_HANDLE, measure_around = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     bool failed = false;
     VkPipeline cut = VK_NULL_HANDLE;
@@ -152,16 +151,15 @@ VkPipeline make_pipeline(const State& s, VkFormat format, VkShaderModule fragmen
     return pipeline;
 }
 
-bool ensure_pipeline(State& s, VkFormat format) {
-    if (s.pipeline && s.format == format) return true;
-    if (s.pipeline || !device().features().push_descriptor) return false;   // the scene keeps its format
+bool ensure_pipelines(State& s, VkFormat format) {
+    if (s.limit && s.format == format) return true;
+    if (s.limit || !device().features().push_descriptor) return false;   // the scene keeps its format
     s.format = format;
     if (!s.layout && !make_layouts(s)) return false;
-    s.pipeline = make_pipeline(s, format, make_module(kGlowLimitFrag, sizeof kGlowLimitFrag), multiply_by_shader());
     s.measure_level = make_pipeline(s, kLevelFormat, make_module(kEffectLevelFrag, sizeof kEffectLevelFrag), replace_all());
     s.measure_around = make_pipeline(s, kLevelFormat, make_module(kEffectAroundFrag, sizeof kEffectAroundFrag), replace_all());
-    if (s.measure_level && s.measure_around) s.effects = make_pipeline(s, format, make_module(kEffectLimitFrag, sizeof kEffectLimitFrag), multiply_by_shader());
-    return s.pipeline != VK_NULL_HANDLE;
+    if (s.measure_level && s.measure_around) s.limit = make_pipeline(s, format, make_module(kEffectLimitFrag, sizeof kEffectLimitFrag), multiply_by_shader());
+    return s.limit != VK_NULL_HANDLE;
 }
 
 bool ensure_cut(State& s) {
@@ -243,8 +241,8 @@ void draw_over_scene(Frame& f, const State& s, Texture* scene, VkPipeline pipeli
 
 uint32_t count_blocks(uint32_t size, uint32_t block) { return (size + block - 1) / block; }
 
-// Leaves in s.around how bright the effects are around each place; returns the pixels in one of its blocks, 0: there is no image for it
-uint32_t measure_surroundings(Frame& f, State& s, VkExtent3D scene) {
+// Leaves in s.around how bright the effects and the glow are around each place; returns the pixels in one of its blocks, 0: there is no image for it
+uint32_t measure_surroundings(Frame& f, State& s, VkExtent3D scene, VkImageView before) {
     const VkExtent3D fine = {count_blocks(scene.width, kLevelBlock), count_blocks(scene.height, kLevelBlock), 1};
     const uint32_t block = std::max(1u, (fine.height + 16) / 32);   // about 32 blocks from top to bottom
     const VkExtent3D coarse = {count_blocks(fine.width, block), count_blocks(fine.height, block), 1};
@@ -252,7 +250,7 @@ uint32_t measure_surroundings(Frame& f, State& s, VkExtent3D scene) {
     const bool is_ready = s.level.ensure({fine.width, fine.height}, kLevelFormat, usage, "effect level") && s.around.ensure({coarse.width, coarse.height}, kLevelFormat, usage, "effects around");
     if (!is_ready) return 0;
     s.level.to(f.cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    draw_full(f, s, s.level.img.view, fine, s.measure_level, {s.copy.img.view, s.white.img.view, s.with_effects.img.view}, {});
+    draw_full(f, s, s.level.img.view, fine, s.measure_level, {before, s.white.img.view, s.with_effects.img.view, VK_NULL_HANDLE, VK_NULL_HANDLE, s.glow.img.view}, {});
     s.level.to(f.cb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     s.around.to(f.cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     draw_full(f, s, s.around.img.view, coarse, s.measure_around, {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, s.level.img.view}, {0.0f, 0.0f, static_cast<int32_t>(block)});
@@ -267,7 +265,7 @@ void start_frame_if_new(State& s) {
     s.target = nullptr;
     s.done = false;
     s.stage = EffectStage::Waiting;
-    s.has_values = false;
+    s.has_values = s.has_sharp = false;
 }
 
 }  // namespace
@@ -295,32 +293,39 @@ void glow_keep_white(Frame& f, Texture* white) {
     s.has_white = true;
 }
 
-void glow_limit(Frame& f, Texture* scene) {
+void glow_keep(Frame& f, Texture* scene) {
     State& s = st();
     s.done = true;
-    s.failed = !ensure_pipeline(s, tex_vk_format(scene)) || !ensure_scene_copy(scene, s.copy, "glow copy");
-    if (s.failed) {
-        NXLOG_W(kTag, "the pass was not made: glowing materials stay as bright as the game's scene has them");
-        return;
-    }
-    copy_scene(f, scene, s.copy);
-    draw_over_scene(f, s, scene, s.pipeline, {s.copy.img.view, s.white.img.view}, {});
+    s.failed = !ensure_pipelines(s, tex_vk_format(scene)) || !ensure_scene_copy(scene, s.glow, "glow copy") || !ensure_scene_copy(scene, s.with_effects, "scene copy");
+    if (s.failed) NXLOG_W(kTag, "the pass was not made: glowing materials and effects stay as bright as the game's scene has them");
+    else copy_scene(f, scene, s.glow);
+}
+
+bool scene_is_unlimited(Texture* t) {
+    const State& s = st();
+    return t && t == s.target && s.done && !s.failed && s.stage != EffectStage::Limited && tex_vk_format(t) == s.format;
 }
 
 bool effects_start_with(Texture* t, bool overwrites_all, bool has_depth_test) {
     State& s = st();
-    const bool is_lit_scene = t && t == s.target && s.done && !s.failed && s.effects;
-    if (!is_lit_scene) return false;
+    if (!scene_is_unlimited(t)) return false;
     if (overwrites_all && s.stage == EffectStage::Waiting) s.stage = EffectStage::SceneIsWhole;
     return s.stage == EffectStage::SceneIsWhole && has_depth_test;
 }
 
 void effects_keep_scene(Frame& f, Texture* scene) {
     State& s = st();
-    const bool is_ready = tex_vk_format(scene) == s.format && ensure_scene_copy(scene, s.copy, "glow copy") && ensure_scene_copy(scene, s.with_effects, "effects copy");
-    s.stage = is_ready ? EffectStage::Drawing : EffectStage::Limited;
+    const bool is_ready = ensure_scene_copy(scene, s.copy, "copy without effects");
+    s.stage = is_ready ? EffectStage::Drawing : EffectStage::Uncopied;
     if (is_ready) copy_scene(f, scene, s.copy);
     else NXLOG_W(kTag, "no copy of the scene: effects stay as bright as the game draws them");
+}
+
+void scene_keep_sharp(Frame& f, Texture* scene) {
+    State& s = st();
+    if (s.has_sharp || !ensure_scene_copy(scene, s.sharp, "copy without blur")) return;
+    copy_scene(f, scene, s.sharp);
+    s.has_sharp = true;
 }
 
 bool effects_are_drawn_into(Texture* t) {
@@ -338,17 +343,19 @@ VkImageView effects_value_target(Frame& f, Texture* scene, bool& is_empty) {
     return s.values.img.view;
 }
 
-void effects_limit(Frame& f, Texture* scene, float strength) {
+void scene_limit(Frame& f, Texture* scene, float effect_strength) {
     State& s = st();
+    const bool has_effects = s.stage == EffectStage::Drawing;
     s.stage = EffectStage::Limited;
-    if (strength >= 1.0f && !s.has_values) return;
     copy_scene(f, scene, s.with_effects);
-    const uint32_t block = measure_surroundings(f, s, tex_image_extent(scene, 0));
+    const VkImageView before = has_effects ? s.copy.img.view : s.with_effects.img.view;
+    const uint32_t block = measure_surroundings(f, s, tex_image_extent(scene, 0), before);
     if (!block) return;
     if (s.has_values) s.values.to(f.cb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const VkImageView values = s.has_values ? s.values.img.view : s.white.img.view;
-    draw_over_scene(f, s, scene, s.effects, {s.copy.img.view, s.white.img.view, s.with_effects.img.view, values, s.around.img.view},
-                    {strength, s.has_values ? 1.0f : 0.0f, static_cast<int32_t>(block)});
+    const VkImageView sharp = s.has_sharp ? s.sharp.img.view : s.with_effects.img.view;
+    draw_over_scene(f, s, scene, s.limit, {before, s.white.img.view, s.with_effects.img.view, values, s.around.img.view, s.glow.img.view, sharp},
+                    {effect_strength, s.has_values ? 1.0f : 0.0f, static_cast<int32_t>(block)});
 }
 
 void cut_negative_light(Frame& f, Texture* scene) {
