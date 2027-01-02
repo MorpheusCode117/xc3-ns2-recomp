@@ -6037,6 +6037,7 @@ int main(int argc, char **argv) {
         g_boot_win_h = win_h;
         NXLOG_I("boot", "window %dx%d (%s, %s)", win_w, win_h, play_disp.window_mode.c_str(), size_src);
         if (!nxrt::platform::create_window(wd)) die("cannot create the window");
+        if (play_disp.monitor > 0) nxrt::platform::move_to_display(play_disp.monitor);   // before the renderer asks this monitor for HDR
         // Paint the window background black immediately and apply a custom local .ico (if present) for the
         // taskbar, Alt+Tab switcher and title bar before entering fullscreen and creating the swapchain.
         if (HWND hwnd = static_cast<HWND>(nxrt::platform::native_hwnd())) {

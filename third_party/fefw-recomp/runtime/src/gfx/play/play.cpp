@@ -1581,6 +1581,7 @@ DisplayConfig display() {
     d.width = st.settings.display.width;
     d.height = st.settings.display.height;
     d.window_mode = st.settings.display.window_mode;
+    d.monitor = st.settings.display.monitor;
     d.vsync = st.settings.display.vsync;
     d.fps_cap = st.settings.display.fps_cap;
     d.keep_aspect = st.settings.display.keep_aspect;
