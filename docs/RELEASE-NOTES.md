@@ -1,5 +1,22 @@
 # Release notes
 
+## 0.0.5
+
+**Run Set up again after updating**: the game program changes. The launcher asks for it and blocks Play until it is done. Your saves, settings and the extracted game stay.
+
+- **Shaders are prepared before the game starts.** The first start shows a full screen with the progress and the time left, on almost all processor threads. Before, this ran behind the game on a few threads, and objects could be missing for a moment. It takes about a minute on a fast PC and longer on a smaller one. It comes back only after a new graphics driver or card. You can close the window: the next start goes on from there.
+- **Sharper 3D at every output size** (#44, #50): `[xc3] engine_scale` is on by default, and now covers native 1440p, native 4K and ultrawide. The game builds its 3D picture at the size your render quality asks for, which removes the lines and shimmer on rock and distant ground. If a scene looks wrong, set `engine_scale = 0` and tell us your card, output size and render quality.
+- **Faster and smoother** (#89, #92): lower processor and memory use, less input latency on the camera, and grass and plants written on the graphics card. HUD, distant characters and glows move at the full frame rate.
+- **Any frame rate** (#89): `[xc3] fps` follows the display by default, or takes a number from 30 up, or `unlimited`. Cutscenes stay at 60.
+- **Ultrawide** (#7): 21:9 and 32:9 on game version 3.0.0, with the HUD and world markers in the right place.
+- **HDR** (#89): the full range is shown without the game's tone map clipping it.
+- **Frame generation** (#92): the picture no longer freezes when the graphics card cannot keep up.
+- **Crash fixes** (#92, #93): long enemy distances no longer crash the game.
+- **Picture fixes** (#92): enemy HP bars stay filled while the camera moves, and particles stay in place with an upscaler.
+- **New grass density setting** (#92).
+- **Buttons** (#40): A/B and X/Y match the letters on your pad outside a battle. In a battle the arts keep the console layout.
+- **Launcher**: it can update itself from the GitHub releases, shows the right game name, and no longer writes values that override your F1 settings (#83).
+
 ## 0.0.4
 
 - **DLSS** (#58, #63, #62): in Performance mode the game uses model K once it also gets a native-size input, because NVIDIA's default model M draws rows of black lines there. A model forced in the NVIDIA app (Latest, M or L) overrides it and brings the lines back: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md). When Streamline warns that the video-memory budget is exceeded (4K on an 8 GB card), DLSS now stays on instead of falling back to the built-in upscaler for the rest of the session. Frame generation has one depth and motion slot per frame in flight.
