@@ -27,6 +27,7 @@
 #include "nxrt/log.h"
 #include "nvn_enums.h"
 #include "nvn_format.h"
+#include "nvn_glow_limit.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_pipeline_store.h"
 #include "nvn_spirv_patch.h"
@@ -960,8 +961,9 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     const bool sdr_deband = key.sdr_tone_map && extras::sdr_deband_on() && fs->spirv_words <= 65536;
 
     const bool want_cut = key.cut_negative != 0 && !key.no_out && !want_int_out;
+    const bool writes_effect_value = key.color_format[kEffectValueSlot] == kEffectValueFormat;
 
-    if (!want_prune && !want_uint_smp && !sdr_deband && !want_cut) {
+    if (!want_prune && !want_uint_smp && !sdr_deband && !want_cut && !writes_effect_value) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -977,6 +979,8 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     if (flags) id.push_back(0x30000000u | flags);
     if (want_prune) id.push_back(0x50000000u | keep_mask);
     if (want_cut) id.push_back(0x60000000u | key.cut_negative);
+    const bool mixes_by_alpha = key.blend_src_rgb[0] == VK_BLEND_FACTOR_SRC_ALPHA;
+    if (writes_effect_value) id.push_back(0x70000000u | (mixes_by_alpha ? 1u : 0u));
     if (want_uint_smp) {
         for (uint32_t i = 0; i < 64 && i < fs->refl.bindings.size(); ++i) {
             if (!((key.uint_samplers >> i) & 1ull)) continue;
@@ -1007,6 +1011,9 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     }
     if (want_cut) {
         if (spirv_cut_negative_outputs(cur, key.cut_negative, tmp)) { cur = std::move(tmp); changed = true; }
+    }
+    if (writes_effect_value) {
+        if (spirv_add_luminance_output(cur, kEffectValueSlot, mixes_by_alpha, tmp)) { cur = std::move(tmp); changed = true; }
     }
     if (!slots.empty()) {
         if (spirv_uint_samplers(cur, slots, tmp)) { cur = std::move(tmp); changed = true; }

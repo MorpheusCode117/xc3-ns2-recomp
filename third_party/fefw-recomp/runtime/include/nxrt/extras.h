@@ -51,6 +51,7 @@ struct HdrSettings {
     bool deband = true;              // hide the 8-bit picture's steps (banding) in HDR with a fine noise
     HdrStyle style = HdrStyle::Accurate;   // live
     double highlight_strength = 0.6; // kept highlights: 0 = as bright as SDR, 1 = as bright as the light really is (live)
+    double effect_brightness = 1.0;  // kept highlights: on top of our values for attacks, sparks and magic, 0 = as bright as SDR .. 2 (live)
     ScenePrecision scene_precision = ScenePrecision::Limited;   // applies at the next start
 };
 

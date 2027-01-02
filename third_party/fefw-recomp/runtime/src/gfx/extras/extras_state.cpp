@@ -64,6 +64,7 @@ Settings settings_from_config() {
     s.hdr.style = hl == "p3" || hl == "vivid" ? HdrStyle::P3 : HdrStyle::Accurate;   // vivid: the style P3 replaced
     if (s.hdr.style == HdrStyle::Accurate && hl != "accurate") NXLOG_W("hdr", "[hdr] style = %s is not accurate or p3: accurate is used", hl.c_str());
     s.hdr.highlight_strength = std::clamp(config_get_double("hdr", "highlight_strength", 0.6), 0.0, 1.0);
+    s.hdr.effect_brightness = std::clamp(config_get_double("hdr", "effect_brightness", 1.0), 0.0, 2.0);
     const std::string precision = lower(config_get_str("hdr", "scene_precision", "limited"));
     s.hdr.scene_precision = precision == "full" ? ScenePrecision::Full : ScenePrecision::Limited;
     if (s.hdr.scene_precision == ScenePrecision::Limited && precision != "limited")

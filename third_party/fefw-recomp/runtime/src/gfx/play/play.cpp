@@ -1493,6 +1493,7 @@ extras::Settings merge_env(const extras::Settings& from_file) {
     if (config_has("hdr", "deband")) r.hdr.deband = env.hdr.deband;
     if (config_has("hdr", "style")) r.hdr.style = env.hdr.style;
     if (config_has("hdr", "highlight_strength")) r.hdr.highlight_strength = env.hdr.highlight_strength;
+    if (config_has("hdr", "effect_brightness")) r.hdr.effect_brightness = env.hdr.effect_brightness;
     if (config_has("hdr", "scene_precision")) r.hdr.scene_precision = env.hdr.scene_precision;
     if (config_has("upscale", "mode")) r.upscale.mode = env.upscale.mode;
     if (config_has("upscale", "sharpness")) r.upscale.sharpness = env.upscale.sharpness;

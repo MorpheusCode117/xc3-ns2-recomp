@@ -146,6 +146,7 @@ struct Pass {
     bool depth_general = false; // ... and the pass also writes its stencil: GENERAL, the only layout that is both (see depth_pass_layout)
     uint32_t color_general = 0; // bit i: colour attachment i is also a storage image of the draw, so it has to be GENERAL
     uint32_t color_feedback = 0; // bit i: colour attachment i is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (sampled in-place, zero copy)
+    bool has_effect_values = false;   // effects_value_target is attached at kEffectValueSlot
     uint32_t samples = 1;
     float scale = 1.0f;         // resolution scale of the attachments ([gfx] render_scale): viewports and scissors are multiplied by it
 };
@@ -1173,6 +1174,9 @@ bool g_vp_centered = false;
 
 // The colour targets of the open pass that a subtracting draw may have left below 0 (cut_negative_light)
 uint32_t g_subtracted_slots = 0;
+// The draw's fragment shader is an effect with a value of its own in HDR (extras::hdr_effect_value); 1: it has none
+float g_effect_value = 1.0f;
+bool g_pipe_writes_value = false;
 
 void split_maybe();   // [nvn] split_draws, defined after end_pass
 
@@ -1209,6 +1213,7 @@ bool end_pass(bool to_pass = false) {
         g_subtracted_slots = 0;
         g_pass_unsafe = true;
     }
+    if (P.has_effect_values) g_pass_unsafe = true;
     bool barrier_emitted = false;
     if (to_pass && g_tracked && !g_pass_unsafe) {
         auto remember = [](const Target& part, VkImageLayout l) {
@@ -1506,12 +1511,14 @@ void flush_rt_cpu_readback() {
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
 bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general = false, uint32_t color_general = 0, uint32_t color_feedback = 0) {
     const bool want_int_out = int_outputs_wanted();
-    if (P.open && P.targets_clean && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
+    const bool wants_effect_values = g_effect_value != 1.0f && S.ncolor && effects_are_drawn_into(S.color_tex[0].get());
+    const bool has_wanted_values = !wants_effect_values || P.has_effect_values;
+    if (P.open && P.targets_clean && has_wanted_values && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
         P.color_general == color_general && (P.color_feedback & color_feedback) == color_feedback &&
         (!writes || S.ncolor || S.depth_tex))
         return true;
     const VkExtent2D bare = writes && !S.ncolor && !S.depth_tex ? viewport_extent() : VkExtent2D{0, 0};
-    const bool matched = P.open && targets_match();
+    const bool matched = P.open && has_wanted_values && targets_match();
     if (matched && P.depth_ro == depth_ro && P.depth_general == depth_general && P.color_general == color_general &&
         (P.color_feedback & color_feedback) == color_feedback &&
         bare.width <= P.extent.width && bare.height <= P.extent.height) {
@@ -1651,6 +1658,17 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         if (colors[i].imageView) last = i + 1;
     ri.colorAttachmentCount = S.ncolor;
     ri.pColorAttachments = colors;
+    if (wants_effect_values) {
+        bool is_empty = false;
+        for (uint32_t i = S.ncolor; i <= kEffectValueSlot; ++i) colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        VkRenderingAttachmentInfo& values = colors[kEffectValueSlot];
+        values.imageView = effects_value_target(*F, S.color_tex[0].get(), is_empty);
+        values.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        values.loadOp = is_empty ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        values.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        P.has_effect_values = values.imageView != VK_NULL_HANDLE;
+        if (P.has_effect_values) ri.colorAttachmentCount = kEffectValueSlot + 1;
+    }
     if (have_depth) {
         ri.pDepthAttachment = &depth;
         if (P.has_stencil) ri.pStencilAttachment = &stencil;
@@ -4393,6 +4411,28 @@ void record_scene_share(GraphicsKey& key) {
     key.write_mask[0] |= 8;
 }
 
+// The effect's light goes to one more target, times its value - 1 (the blend constants, set_dynamic_state)
+void add_effect_value_target(GraphicsKey& key) {
+    const auto reads_constants = [](uint8_t factor) { return factor >= VK_BLEND_FACTOR_CONSTANT_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; };
+    for (uint32_t i = 0; i < P.ncolor; ++i) {
+        const bool needs_constants = key.blend_enable[i] && (reads_constants(key.blend_src_rgb[i]) || reads_constants(key.blend_dst_rgb[i]) ||
+                                                             reads_constants(key.blend_src_a[i]) || reads_constants(key.blend_dst_a[i]));
+        if (needs_constants) return;
+    }
+    const bool adds_light = key.blend_src_rgb[0] == VK_BLEND_FACTOR_ONE || key.blend_src_rgb[0] == VK_BLEND_FACTOR_SRC_ALPHA;
+    const bool is_sum = key.blend_enable[0] && key.blend_op_rgb[0] == VK_BLEND_OP_ADD;
+    if (!adds_light || !is_sum || key.dual_src) return;
+    key.color_count = kEffectValueSlot + 1;
+    key.color_format[kEffectValueSlot] = kEffectValueFormat;
+    key.blend_enable[kEffectValueSlot] = 1;
+    key.blend_src_rgb[kEffectValueSlot] = VK_BLEND_FACTOR_CONSTANT_COLOR;
+    key.blend_dst_rgb[kEffectValueSlot] = VK_BLEND_FACTOR_ONE;
+    key.blend_src_a[kEffectValueSlot] = VK_BLEND_FACTOR_ZERO;
+    key.blend_dst_a[kEffectValueSlot] = VK_BLEND_FACTOR_ONE;
+    key.blend_op_rgb[kEffectValueSlot] = key.blend_op_a[kEffectValueSlot] = VK_BLEND_OP_ADD;
+    key.write_mask[kEffectValueSlot] = VK_COLOR_COMPONENT_R_BIT;
+}
+
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     std::memset(&key, 0, sizeof key);
     key.stage[0] = S.stage[kVertex];
@@ -4561,6 +4601,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.sdr_tone_map = 0;
         key.cut_negative = 0;
     }
+    if (P.has_effect_values && g_effect_value != 1.0f) add_effect_value_target(key);
     clear_unused_blends(key);
     return true;
 }
@@ -4928,12 +4969,13 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
             }
         }
     }
-    if (dirty & kDynBlend) {
-        if (!g_bound_dyn.blend_valid || std::memcmp(g_bound_dyn.blend_color, S.blend_color, sizeof(S.blend_color)) != 0) {
-            vkCmdSetBlendConstants(cb, S.blend_color);
-            std::memcpy(g_bound_dyn.blend_color, S.blend_color, sizeof(S.blend_color));
-            g_bound_dyn.blend_valid = true;
-        }
+    const float value_constants[4] = {g_effect_value - 1.0f, 0.0f, 0.0f, 0.0f};
+    const float* const blend_constants = g_pipe_writes_value ? value_constants : S.blend_color;
+    const bool has_blend_constants = g_bound_dyn.blend_valid && std::memcmp(g_bound_dyn.blend_color, blend_constants, sizeof value_constants) == 0;
+    if (!has_blend_constants) {
+        vkCmdSetBlendConstants(cb, blend_constants);
+        std::memcpy(g_bound_dyn.blend_color, blend_constants, sizeof value_constants);
+        g_bound_dyn.blend_valid = true;
     }
 }
 
@@ -5397,6 +5439,40 @@ void keep_white_level(const ProgLayout& pl) {
     }
 }
 
+void limit_effects(Texture* scene) {
+    end_pass();
+    effects_limit(*F, scene, extras::hdr_effect_strength());
+    wait_for_all_writes();
+    g_dirty = kAllDirty;
+}
+
+// A scene without the draw that adds the bloom gets its effects limited at the tone map
+void limit_effects_read_by(const ProgLayout& pl) {
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
+        Texture* t = resolve_texture(d).tex;
+        if (effects_are_drawn_into(t)) return limit_effects(t);
+    }
+}
+
+// A draw into the HDR scene after its lighting (nvn_glow_limit.h)
+void prepare_effect_draw() {
+    const auto adds_bloom = [](const std::string& hash) { return hash == "8032e8a80e362859" || hash == "8500dd062a8b7d5f"; };   // the second one adds another picture too
+    Texture* const scene = S.color_tex[0].get();
+    const bool is_blended = (S.color.blend_enable_mask & 1u) != 0;
+    const bool overwrites_all = S.ncolor == 1 && !is_blended && !S.ds.depth_test;
+    if (effects_start_with(scene, overwrites_all, S.ds.depth_test)) {
+        end_pass();
+        effects_keep_scene(*F, scene);
+        g_dirty = kAllDirty;
+    }
+    const ShaderInfo* const shader = S.stage[kFragment];
+    if (!shader || !effects_are_drawn_into(scene)) return;
+    if (adds_bloom(shader->hash)) return limit_effects(scene);
+    const bool can_have_value = is_blended && S.ncolor <= kEffectValueSlot && device().features().dynamic_rendering_unused_attachments;
+    if (can_have_value) g_effect_value = extras::hdr_effect_value(shader->hash);
+}
+
 // The game's tone map: its target becomes float16 too, as the steps of R11G11B10F (6 bits, 5 for blue) would show as bands in HDR.
 void prepare_graded_scene(const ProgLayout& pl) {
     const bool is_plain_pass = S.ncolor == 1 && (S.color.blend_enable_mask & 1u) == 0 && S.stage[kFragment];
@@ -5408,6 +5484,7 @@ void prepare_graded_scene(const ProgLayout& pl) {
     if (!is_tone_map) return;
     hudless_note_graded_scene();
     if (extras::hdr_shown_as_sdr()) return;
+    limit_effects_read_by(pl);
     keep_white_level(pl);
     if (!is_narrow) return;
     end_pass();
@@ -5783,11 +5860,15 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         rs_mark(kRsPrepUpscale);
     }
     rs_mark(kRsPrep);
-    if (S.ncolor && glow_is_ready(S.color_tex[0].get()) && extras::hdr_highlights_kept() && !extras::hdr_shown_as_sdr()) {
+    const bool is_hdr_draw = S.ncolor && extras::hdr_highlights_kept() && !extras::hdr_shown_as_sdr();
+    if (is_hdr_draw && glow_is_ready(S.color_tex[0].get())) {
         end_pass();
         glow_limit(*F, S.color_tex[0].get());
+        wait_for_all_writes();
         g_dirty = kAllDirty;
     }
+    g_effect_value = 1.0f;
+    if (is_hdr_draw) prepare_effect_draw();
     if (S.ncolor && hudless_candidate(S.color_tex[0].get(), (S.color.blend_enable_mask & 1u) != 0)) {   // the scene before the UI (nvn_hudless.h)
         end_pass();
         hudless_capture(*F, S.color_tex[0].get());
@@ -5837,6 +5918,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
         { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, g_is_ordered_draw ? nullptr : draw_may_defer); }   // an ordered draw always has the game's own way to fall back on
+        g_pipe_writes_value = g_pipe && key.color_format[kEffectValueSlot] == kEffectValueFormat;
+        const bool is_value_late = !g_pipe && key.color_format[kEffectValueSlot] == kEffectValueFormat;
+        if (is_value_late) {   // its pipeline is still being made: the game's own draws meanwhile
+            const float value = std::exchange(g_effect_value, 1.0f);
+            build_key(key, topo);
+            g_effect_value = value;
+            g_pipe = graphics_pipeline(key, *pl, draw_may_defer);
+        }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;

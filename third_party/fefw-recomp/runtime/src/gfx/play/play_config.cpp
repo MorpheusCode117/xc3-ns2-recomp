@@ -552,6 +552,7 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
                 return true;
             }
             if (k == "highlight_strength") return set_real(0.0, 1.0, &h.highlight_strength);
+            if (k == "effect_brightness") return set_real(0.0, 2.0, &h.effect_brightness);
             if (k == "scene_precision") {
                 int i = 0;
                 if (!pick_word(k, v, kScenePrecisionWords, &i, msg)) return false;
@@ -1033,6 +1034,7 @@ std::string format_settings(const Settings& s) {
     kv("deband", flag(s.extras.hdr.deband));
     kv("style", kHdrStyleWords[static_cast<int>(s.extras.hdr.style)]);
     kv("highlight_strength", num_exact(s.extras.hdr.highlight_strength));
+    kv("effect_brightness", num_exact(s.extras.hdr.effect_brightness));
     kv("scene_precision", kScenePrecisionWords[static_cast<int>(s.extras.hdr.scene_precision)]);
 
     o += "\n[upscale]\n";

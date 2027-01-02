@@ -63,6 +63,13 @@ SliderHint hint_highlight_strength(double v) {
     return tag("full", "完全");
 }
 
+SliderHint hint_effect_brightness(double v) {
+    if (v < 0.05) return tag("like SDR", "与 SDR 相同");
+    if (v < 0.95) return tag("calmer", "更柔和");
+    if (v <= 1.05) return tag("recommended", "推荐");
+    return tag("stronger", "更强");
+}
+
 SliderHint hint_ui_white(double nits, double paper_nits) {
     if (nits <= 0) return tag("from Windows", "取自 Windows");
     if (paper_nits > 0 && nits < paper_nits * 0.9) return tag("dimmer than the game", "比画面暗");

@@ -36,6 +36,11 @@ bool hdr_scene_in_full_precision();
 // True when the fragment shader with this hash was given an HDR variant (hdr_tonemap_variant).
 bool hdr_tonemap_patched(const std::string& hash);
 
+// Effects in HDR (nvn_glow_limit.h): the exponent of their brightness above white, `highlight_strength` aside ([hdr] effect_brightness times our rule)
+float hdr_effect_strength();
+// The factor on that exponent for one fragment shader, 1 for most of them ([hdr] effect_tuning over the list in hdr_nvn.cpp)
+float hdr_effect_value(const std::string& hash);
+
 // Scene upscaler (S14): the game renders the 3D scene below the output size ([upscale] scene_scale, the game's dynamic-resolution path) and its tone-map
 // pass reads that small HDR target and writes the full-size window texture. With FSR 1 or NIS on, the replay runs that upscaler on the HDR target first and the
 // tone-map draw reads the result instead of the small target (the game's bilinear filter is bypassed).

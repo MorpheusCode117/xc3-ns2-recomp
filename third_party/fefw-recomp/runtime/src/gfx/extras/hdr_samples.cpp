@@ -49,7 +49,7 @@ HdrSampler::HdrSampler(gfx::Device& device, double seconds) : device_(device), i
     std::error_code error;
     std::filesystem::create_directories(folder_, error);
     std::ofstream list(folder_ / "samples.csv");
-    list << "file,frame,seconds,width,height,format,style,highlight_strength,scene_precision,paper_white_nits,peak_nits,ui_white_nits,windows_sdr_white_nits\n";
+    list << "file,frame,seconds,width,height,format,style,highlight_strength,effect_brightness,scene_precision,paper_white_nits,peak_nits,ui_white_nits,windows_sdr_white_nits\n";
     if (!list) {
         NXLOG_W(kTag, "samples: %s cannot be written, no pictures are saved", folder_.string().c_str());
         state_ = State::Stopped;
@@ -128,9 +128,9 @@ bool HdrSampler::write_sample() {
     picture.write(static_cast<const char*>(buffer_.mapped), static_cast<std::streamsize>(sample_.bytes));
     picture.close();
     char line[256];
-    std::snprintf(line, sizeof line, "%s,%llu,%.3f,%u,%u,%s,%s,%.2f,%s,%.1f,%.1f,%.1f,%.1f\n", name, static_cast<unsigned long long>(sample_.frame), sample_.seconds,
+    std::snprintf(line, sizeof line, "%s,%llu,%.3f,%u,%u,%s,%s,%.2f,%.2f,%s,%.1f,%.1f,%.1f,%.1f\n", name, static_cast<unsigned long long>(sample_.frame), sample_.seconds,
                   sample_.size.width, sample_.size.height, get_format_name(sample_.format), sample_.settings.style == HdrStyle::P3 ? "p3" : "accurate",
-                  sample_.settings.highlight_strength, sample_.settings.scene_precision == ScenePrecision::Full ? "full" : "limited", sample_.levels.paper_white_nits,
+                  sample_.settings.highlight_strength, sample_.settings.effect_brightness, sample_.settings.scene_precision == ScenePrecision::Full ? "full" : "limited", sample_.levels.paper_white_nits,
                   sample_.levels.peak_nits, sample_.settings.ui_white_nits, sample_.levels.display_sdr_white_nits);
     std::ofstream list(folder_ / "samples.csv", std::ios::app);
     list << line;

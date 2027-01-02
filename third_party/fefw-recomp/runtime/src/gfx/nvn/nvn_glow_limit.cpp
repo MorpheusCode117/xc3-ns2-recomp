@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Full-screen passes over the scene's light: glowing materials on HDR output and negative light (nvn_glow_limit.h).
+// Full-screen passes over the scene's light: glowing materials and effects on HDR output, and negative light (nvn_glow_limit.h).
 #include "nvn_glow_limit.h"
 
 #include "nvn_hudless.h"
@@ -13,12 +13,23 @@ constexpr const char* kTag = "glow";
 
 #include "extras/extras_shaders.inc"
 
+enum class EffectStage : uint8_t { Waiting, SceneIsWhole, Drawing, Limited };
+
+struct EffectPush {
+    float strength;
+    float has_values;
+};
+
 struct State {
     Texture* target = nullptr;   // the scene texture the materials of this frame write their glow to
     bool done = false;
     uint64_t frame = 0;
     TrackedImage copy, white;
     bool has_white = false;
+    EffectStage stage = EffectStage::Waiting;
+    TrackedImage with_effects, values;
+    bool has_values = false;
+    VkPipeline effects = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -43,11 +54,11 @@ VkShaderModule make_module(const uint32_t* code, size_t bytes) {
 }
 
 bool make_layouts(State& s) {
-    VkDescriptorSetLayoutBinding bindings[2] = {};
-    for (uint32_t i = 0; i < 2; ++i) bindings[i] = {i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutBinding bindings[4] = {};
+    for (uint32_t i = 0; i < 4; ++i) bindings[i] = {i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo set_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     set_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-    set_info.bindingCount = 2;
+    set_info.bindingCount = 4;
     set_info.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(vkdev(), &set_info, nullptr, &s.set_layout) != VK_SUCCESS) return false;
     vk_gauge_descriptor_set_layouts().add(1);
@@ -55,6 +66,9 @@ bool make_layouts(State& s) {
     VkPipelineLayoutCreateInfo layout_info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layout_info.setLayoutCount = 1;
     layout_info.pSetLayouts = &s.set_layout;
+    const VkPushConstantRange push = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(EffectPush)};
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &push;
     if (vkCreatePipelineLayout(vkdev(), &layout_info, nullptr, &s.layout) != VK_SUCCESS) return false;
     vk_gauge_pipeline_layouts().add(1);
     return true;
@@ -128,7 +142,9 @@ bool ensure_pipeline(State& s, VkFormat format) {
     if (s.pipeline && s.format == format) return true;
     if (s.pipeline || !device().features().push_descriptor) return false;   // the scene keeps its format
     s.format = format;
-    if (s.layout || make_layouts(s)) s.pipeline = make_pipeline(s, format, make_module(kGlowLimitFrag, sizeof kGlowLimitFrag), multiply_by_shader());
+    if (!s.layout && !make_layouts(s)) return false;
+    s.pipeline = make_pipeline(s, format, make_module(kGlowLimitFrag, sizeof kGlowLimitFrag), multiply_by_shader());
+    s.effects = make_pipeline(s, format, make_module(kEffectLimitFrag, sizeof kEffectLimitFrag), multiply_by_shader());
     return s.pipeline != VK_NULL_HANDLE;
 }
 
@@ -168,12 +184,50 @@ void copy_image(Frame& f, Texture* from, TrackedImage& to, VkExtent3D size) {
     to.to(f.cb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
+// Leaves the scene in the colour attachment layout
+void copy_scene(Frame& f, Texture* scene, TrackedImage& copy) {
+    tex_transition(scene, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    copy.to(f.cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    copy_image(f, scene, copy, tex_image_extent(scene, 0));
+    tex_transition(scene, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
+
+bool ensure_scene_copy(Texture* scene, TrackedImage& copy, const char* name) {
+    const VkExtent3D size = tex_image_extent(scene, 0);
+    return tex_copy_source_ok(scene) && copy.ensure({size.width, size.height}, tex_vk_format(scene), VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, name);
+}
+
+// Multiplies the scene by what the pipeline's shader makes of the images (bindings 0, 1, ...)
+void draw_over_scene(Frame& f, const State& s, Texture* scene, VkPipeline pipeline, std::initializer_list<VkImageView> views, const EffectPush& push) {
+    const VkImageView target = tex_attachment_view(scene, 0, 0, 1, tex_vk_format(scene));
+    if (!target) return;
+    VkDescriptorImageInfo images[4] = {};
+    VkWriteDescriptorSet writes[4] = {};
+    uint32_t count = 0;
+    for (const VkImageView view : views) {
+        images[count] = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        writes[count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[count].dstBinding = count;
+        writes[count].descriptorCount = 1;
+        writes[count].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[count].pImageInfo = &images[count];
+        ++count;
+    }
+    begin_scene_pass(f, target, tex_image_extent(scene, 0), pipeline);
+    vkCmdPushDescriptorSetKHR(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, 0, count, writes);
+    vkCmdPushConstants(f.cb, s.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+    vkCmdDraw(f.cb, 3, 1, 0, 0);
+    vkCmdEndRendering(f.cb);
+}
+
 void start_frame_if_new(State& s) {
     const uint64_t frame = counters().presents.load(std::memory_order_relaxed);
     if (s.frame == frame) return;
     s.frame = frame;
     s.target = nullptr;
     s.done = false;
+    s.stage = EffectStage::Waiting;
+    s.has_values = false;
 }
 
 }  // namespace
@@ -204,34 +258,54 @@ void glow_keep_white(Frame& f, Texture* white) {
 void glow_limit(Frame& f, Texture* scene) {
     State& s = st();
     s.done = true;
-    const VkExtent3D size = tex_image_extent(scene, 0);
-    const VkFormat format = tex_vk_format(scene);
-    s.failed = !tex_copy_source_ok(scene) || !ensure_pipeline(s, format) ||
-               !s.copy.ensure({size.width, size.height}, format, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "glow copy");
+    s.failed = !ensure_pipeline(s, tex_vk_format(scene)) || !ensure_scene_copy(scene, s.copy, "glow copy");
     if (s.failed) {
         NXLOG_W(kTag, "the pass was not made: glowing materials stay as bright as the game's scene has them");
         return;
     }
-    tex_transition(scene, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    s.copy.to(f.cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    copy_image(f, scene, s.copy, size);
-    tex_transition(scene, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    const VkImageView target = tex_attachment_view(scene, 0, 0, 1, format);
-    if (!target) return;
+    copy_scene(f, scene, s.copy);
+    draw_over_scene(f, s, scene, s.pipeline, {s.copy.img.view, s.white.img.view}, {});
+}
 
-    begin_scene_pass(f, target, size, s.pipeline);
-    const VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, s.copy.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {VK_NULL_HANDLE, s.white.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    VkWriteDescriptorSet writes[2] = {};
-    for (uint32_t i = 0; i < 2; ++i) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        writes[i].pImageInfo = &images[i];
-    }
-    vkCmdPushDescriptorSetKHR(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, 0, 2, writes);
-    vkCmdDraw(f.cb, 3, 1, 0, 0);
-    vkCmdEndRendering(f.cb);
+bool effects_start_with(Texture* t, bool overwrites_all, bool has_depth_test) {
+    State& s = st();
+    const bool is_lit_scene = t && t == s.target && s.done && !s.failed && s.effects;
+    if (!is_lit_scene) return false;
+    if (overwrites_all && s.stage == EffectStage::Waiting) s.stage = EffectStage::SceneIsWhole;
+    return s.stage == EffectStage::SceneIsWhole && has_depth_test;
+}
+
+void effects_keep_scene(Frame& f, Texture* scene) {
+    State& s = st();
+    const bool is_ready = tex_vk_format(scene) == s.format && ensure_scene_copy(scene, s.copy, "glow copy") && ensure_scene_copy(scene, s.with_effects, "effects copy");
+    s.stage = is_ready ? EffectStage::Drawing : EffectStage::Limited;
+    if (is_ready) copy_scene(f, scene, s.copy);
+    else NXLOG_W(kTag, "no copy of the scene: effects stay as bright as the game draws them");
+}
+
+bool effects_are_drawn_into(Texture* t) {
+    const State& s = st();
+    return t && t == s.target && s.stage == EffectStage::Drawing;
+}
+
+VkImageView effects_value_target(Frame& f, Texture* scene, bool& is_empty) {
+    State& s = st();
+    const VkExtent3D size = tex_image_extent(scene, 0);
+    if (!s.values.ensure({size.width, size.height}, kEffectValueFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "effect values")) return VK_NULL_HANDLE;
+    s.values.to(f.cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    is_empty = !s.has_values;
+    s.has_values = true;
+    return s.values.img.view;
+}
+
+void effects_limit(Frame& f, Texture* scene, float strength) {
+    State& s = st();
+    s.stage = EffectStage::Limited;
+    if (strength == 1.0f && !s.has_values) return;
+    copy_scene(f, scene, s.with_effects);
+    if (s.has_values) s.values.to(f.cb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const VkImageView values = s.has_values ? s.values.img.view : s.white.img.view;
+    draw_over_scene(f, s, scene, s.effects, {s.copy.img.view, s.white.img.view, s.with_effects.img.view, values}, {strength, s.has_values ? 1.0f : 0.0f});
 }
 
 void cut_negative_light(Frame& f, Texture* scene) {

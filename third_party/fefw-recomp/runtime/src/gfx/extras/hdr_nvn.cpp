@@ -2,9 +2,12 @@
 #include "extras/hdr_nvn.h"
 
 #include <atomic>
-#include <mutex>
+#include <cstdlib>
 #include <map>
+#include <mutex>
 #include <set>
+#include <sstream>
+#include <unordered_map>
 
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
@@ -90,6 +93,42 @@ bool hdr_scene_in_full_precision() {
         return is_full;
     }();
     return on;
+}
+
+namespace {
+struct EffectTuning {
+    float rule = 0.5f;
+    std::unordered_map<std::string, float> values = {
+        {"4a30d79a9e81de43", 0.75f},   // explosions and other large effects, drawn at half the size and added here
+        {"e387172bd2d03c0f", 0.75f},   // the same
+    };
+};
+
+const EffectTuning& effect_tuning() {
+    static const EffectTuning tuning = [] {
+        EffectTuning t;
+        std::stringstream entries(config_get_str("hdr", "effect_tuning", ""));
+        for (std::string entry; std::getline(entries >> std::ws, entry, ',');) {
+            const size_t colon = entry.find(':');
+            const std::string name = entry.substr(0, colon);
+            const double value = colon == std::string::npos ? -1.0 : std::atof(entry.c_str() + colon + 1);
+            const bool is_valid = value >= 0.0 && value <= 8.0 && (name == "all" || name.size() == 16);
+            if (!is_valid) NXLOG_W("hdr", "[hdr] effect_tuning: %s is not all:<0 to 8> or <shader hash>:<0 to 8>, ignored", entry.c_str());
+            else if (name == "all") t.rule = static_cast<float>(value);
+            else t.values[name] = static_cast<float>(value);
+        }
+        return t;
+    }();
+    return tuning;
+}
+}  // namespace
+
+float hdr_effect_strength() { return effect_tuning().rule * static_cast<float>(settings().hdr.effect_brightness); }
+
+float hdr_effect_value(const std::string& hash) {
+    const auto& values = effect_tuning().values;
+    const auto found = values.find(hash);
+    return found == values.end() ? 1.0f : found->second;
 }
 
 bool hdr_is_tonemap(const std::string& hash, const std::function<std::vector<uint32_t>()>& read_words) {

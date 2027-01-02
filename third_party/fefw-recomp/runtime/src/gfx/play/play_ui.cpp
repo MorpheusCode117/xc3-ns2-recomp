@@ -359,6 +359,7 @@ void sanitize(Settings& s) {
     h.highlight_boost = std::clamp(h.highlight_boost, 0.0, 2.0);
     h.ui_white_nits = h.ui_white_nits <= 0 ? 0 : std::clamp(h.ui_white_nits, 80.0, 500.0);
     h.highlight_strength = std::clamp(h.highlight_strength, 0.0, 1.0);
+    h.effect_brightness = std::clamp(h.effect_brightness, 0.0, 2.0);
     s.extras.upscale.sharpness = std::clamp(s.extras.upscale.sharpness, 0.0, 1.0);
     s.extras.picture = extras::picture_clamped(s.extras.picture);
     s.audio.volume = std::clamp(s.audio.volume, 0.0, 1.0);
@@ -1397,6 +1398,13 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                       "How much brighter than normal white lights, fire and effects get. 0.00 is as bright as SDR, 1.00 uses the full brightness of the game's light.\n\n"
                       "Raise it for more dazzling highlights. Lower it if effects are too bright for you.",
                       &hdr.highlight_strength, 0.0, 1.0, 0.05, "%.2f", false, true, hint_tag(hint_highlight_strength(hdr.highlight_strength)))) {
+        mark(p);
+    }
+    if (card_slider_f("hdr_effects", "HDR 特效亮度", "HDR effect brightness",
+                      "攻击、火花和魔法等特效比普通白色亮多少。1.00 是推荐的亮度，0.00 与 SDR 一样亮。太阳、天空和灯光不受影响。\n\n如果战斗画面太刺眼，就调低。",
+                      "How much brighter than normal white attacks, sparks and magic get. 1.00 is the recommended brightness, 0.00 is as bright as SDR. The sun, the sky and lamps stay as they are.\n\n"
+                      "Lower it if fights are too bright for you.",
+                      &hdr.effect_brightness, 0.0, 2.0, 0.05, "%.2f", false, true, hint_tag(hint_effect_brightness(hdr.effect_brightness)))) {
         mark(p);
     }
     int precision = static_cast<int>(hdr.scene_precision);
