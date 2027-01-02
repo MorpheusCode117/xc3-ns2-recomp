@@ -4,7 +4,8 @@
 // into the scene, only the glow is in it, and it is limited there to below twice white. Smoke, motion blur and bloom then work with that.
 //
 // Effects (attacks, sparks, magic) are drawn in one block after the lighting. A copy of the scene from before them tells how much of each pixel's
-// light is theirs, and only that part is limited, right before the bloom is added. The tone map cuts every channel at white, so the light above
+// light is theirs, and only that part is limited, right before the bloom is added. Small things that stand out from their surroundings (sparks,
+// lightning) keep more of it than large ones. The tone map cuts every channel at white, so the light above
 // white decides the brightness in HDR and nothing else: the colours and the bloom stay as in SDR.
 #pragma once
 #include "nvn_gpu_internal.h"
@@ -24,7 +25,7 @@ bool effects_are_drawn_into(Texture* t);
 void effects_limit(Frame& f, Texture* scene, float strength);
 // The colour target for the light of shaders with a value of their own (extras::hdr_effect_value), as a colour attachment. is_empty: clear it.
 constexpr uint32_t kEffectValueSlot = 7;
-constexpr VkFormat kEffectValueFormat = VK_FORMAT_R16_SFLOAT;
+constexpr VkFormat kEffectValueFormat = VK_FORMAT_R16G16_SFLOAT;   // the light times the value, the light
 VkImageView effects_value_target(Frame& f, Texture* scene, bool& is_empty);
 
 // A draw that subtracts light stops at 0 in R11G11B10F. In a scene kept in float16 this pass does it, with no pass open.

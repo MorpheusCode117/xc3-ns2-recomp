@@ -38,7 +38,9 @@ bool hdr_tonemap_patched(const std::string& hash);
 
 // Effects in HDR (nvn_glow_limit.h): the exponent of their brightness above white, `highlight_strength` aside ([hdr] effect_brightness times our rule)
 float hdr_effect_strength();
-// The factor on that exponent for one fragment shader, 1 for most of them ([hdr] effect_tuning over the list in hdr_nvn.cpp)
+// The factor on that exponent for one fragment shader ([hdr] effect_tuning over the list in hdr_nvn.cpp). Most have none: 1 for large effects, up
+// to 2 for small ones that stand out from their surroundings.
+constexpr float kNoEffectValue = -1.0f;
 float hdr_effect_value(const std::string& hash);
 
 // Scene upscaler (S14): the game renders the 3D scene below the output size ([upscale] scene_scale, the game's dynamic-resolution path) and its tone-map

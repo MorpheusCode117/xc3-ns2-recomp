@@ -1174,8 +1174,8 @@ bool g_vp_centered = false;
 
 // The colour targets of the open pass that a subtracting draw may have left below 0 (cut_negative_light)
 uint32_t g_subtracted_slots = 0;
-// The draw's fragment shader is an effect with a value of its own in HDR (extras::hdr_effect_value); 1: it has none
-float g_effect_value = 1.0f;
+// The value of its own the draw's fragment shader has as an effect in HDR (extras::hdr_effect_value)
+float g_effect_value = extras::kNoEffectValue;
 bool g_pipe_writes_value = false;
 
 void split_maybe();   // [nvn] split_draws, defined after end_pass
@@ -1511,7 +1511,7 @@ void flush_rt_cpu_readback() {
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
 bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general = false, uint32_t color_general = 0, uint32_t color_feedback = 0) {
     const bool want_int_out = int_outputs_wanted();
-    const bool wants_effect_values = g_effect_value != 1.0f && S.ncolor && effects_are_drawn_into(S.color_tex[0].get());
+    const bool wants_effect_values = g_effect_value != extras::kNoEffectValue && S.ncolor && effects_are_drawn_into(S.color_tex[0].get());
     const bool has_wanted_values = !wants_effect_values || P.has_effect_values;
     if (P.open && P.targets_clean && has_wanted_values && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
         P.color_general == color_general && (P.color_feedback & color_feedback) == color_feedback &&
@@ -4411,7 +4411,7 @@ void record_scene_share(GraphicsKey& key) {
     key.write_mask[0] |= 8;
 }
 
-// The effect's light goes to one more target, times its value - 1 (the blend constants, set_dynamic_state)
+// The effect's light goes to one more target, times its value and as it is (the blend constants, set_dynamic_state)
 void add_effect_value_target(GraphicsKey& key) {
     const auto reads_constants = [](uint8_t factor) { return factor >= VK_BLEND_FACTOR_CONSTANT_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; };
     for (uint32_t i = 0; i < P.ncolor; ++i) {
@@ -4430,7 +4430,7 @@ void add_effect_value_target(GraphicsKey& key) {
     key.blend_src_a[kEffectValueSlot] = VK_BLEND_FACTOR_ZERO;
     key.blend_dst_a[kEffectValueSlot] = VK_BLEND_FACTOR_ONE;
     key.blend_op_rgb[kEffectValueSlot] = key.blend_op_a[kEffectValueSlot] = VK_BLEND_OP_ADD;
-    key.write_mask[kEffectValueSlot] = VK_COLOR_COMPONENT_R_BIT;
+    key.write_mask[kEffectValueSlot] = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
 }
 
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
@@ -4601,7 +4601,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.sdr_tone_map = 0;
         key.cut_negative = 0;
     }
-    if (P.has_effect_values && g_effect_value != 1.0f) add_effect_value_target(key);
+    if (P.has_effect_values && g_effect_value != extras::kNoEffectValue) add_effect_value_target(key);
     clear_unused_blends(key);
     return true;
 }
@@ -4969,7 +4969,7 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
             }
         }
     }
-    const float value_constants[4] = {g_effect_value - 1.0f, 0.0f, 0.0f, 0.0f};
+    const float value_constants[4] = {g_effect_value, 1.0f, 0.0f, 0.0f};
     const float* const blend_constants = g_pipe_writes_value ? value_constants : S.blend_color;
     const bool has_blend_constants = g_bound_dyn.blend_valid && std::memcmp(g_bound_dyn.blend_color, blend_constants, sizeof value_constants) == 0;
     if (!has_blend_constants) {
@@ -5867,7 +5867,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         wait_for_all_writes();
         g_dirty = kAllDirty;
     }
-    g_effect_value = 1.0f;
+    g_effect_value = extras::kNoEffectValue;
     if (is_hdr_draw) prepare_effect_draw();
     if (S.ncolor && hudless_candidate(S.color_tex[0].get(), (S.color.blend_enable_mask & 1u) != 0)) {   // the scene before the UI (nvn_hudless.h)
         end_pass();
@@ -5921,7 +5921,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_pipe_writes_value = g_pipe && key.color_format[kEffectValueSlot] == kEffectValueFormat;
         const bool is_value_late = !g_pipe && key.color_format[kEffectValueSlot] == kEffectValueFormat;
         if (is_value_late) {   // its pipeline is still being made: the game's own draws meanwhile
-            const float value = std::exchange(g_effect_value, 1.0f);
+            const float value = std::exchange(g_effect_value, extras::kNoEffectValue);
             build_key(key, topo);
             g_effect_value = value;
             g_pipe = graphics_pipeline(key, *pl, draw_may_defer);

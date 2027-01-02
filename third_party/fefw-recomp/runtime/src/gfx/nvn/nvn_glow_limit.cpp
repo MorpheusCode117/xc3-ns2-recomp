@@ -6,6 +6,8 @@
 #include "nxrt/log.h"
 #include "vk_gauges.h"
 
+#include <algorithm>
+
 namespace nxrt::nvn::be::gpu {
 namespace {
 
@@ -18,7 +20,12 @@ enum class EffectStage : uint8_t { Waiting, SceneIsWhole, Drawing, Limited };
 struct EffectPush {
     float strength;
     float has_values;
+    int32_t block;
 };
+
+constexpr uint32_t kBindings = 5;
+constexpr uint32_t kLevelBlock = 8;   // pixels, kEffectLevelFrag
+constexpr VkFormat kLevelFormat = VK_FORMAT_R16_SFLOAT;
 
 struct State {
     Texture* target = nullptr;   // the scene texture the materials of this frame write their glow to
@@ -29,7 +36,8 @@ struct State {
     EffectStage stage = EffectStage::Waiting;
     TrackedImage with_effects, values;
     bool has_values = false;
-    VkPipeline effects = VK_NULL_HANDLE;
+    TrackedImage level, around;
+    VkPipeline effects = VK_NULL_HANDLE, measure_level = VK_NULL_HANDLE, measure_around = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -54,11 +62,11 @@ VkShaderModule make_module(const uint32_t* code, size_t bytes) {
 }
 
 bool make_layouts(State& s) {
-    VkDescriptorSetLayoutBinding bindings[4] = {};
-    for (uint32_t i = 0; i < 4; ++i) bindings[i] = {i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutBinding bindings[kBindings] = {};
+    for (uint32_t i = 0; i < kBindings; ++i) bindings[i] = {i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo set_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     set_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-    set_info.bindingCount = 4;
+    set_info.bindingCount = kBindings;
     set_info.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(vkdev(), &set_info, nullptr, &s.set_layout) != VK_SUCCESS) return false;
     vk_gauge_descriptor_set_layouts().add(1);
@@ -91,7 +99,13 @@ VkPipelineColorBlendAttachmentState keep_larger() {
     return larger;
 }
 
-// A full-screen triangle whose colour is blended with the scene
+VkPipelineColorBlendAttachmentState replace_all() {
+    VkPipelineColorBlendAttachmentState replace = {};
+    replace.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    return replace;
+}
+
+// A full-screen triangle whose colour is blended with the target
 VkPipeline make_pipeline(const State& s, VkFormat format, VkShaderModule fragment, const VkPipelineColorBlendAttachmentState& blending) {
     const VkShaderModule vertex = make_module(kOutVert, sizeof kOutVert);
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -144,7 +158,9 @@ bool ensure_pipeline(State& s, VkFormat format) {
     s.format = format;
     if (!s.layout && !make_layouts(s)) return false;
     s.pipeline = make_pipeline(s, format, make_module(kGlowLimitFrag, sizeof kGlowLimitFrag), multiply_by_shader());
-    s.effects = make_pipeline(s, format, make_module(kEffectLimitFrag, sizeof kEffectLimitFrag), multiply_by_shader());
+    s.measure_level = make_pipeline(s, kLevelFormat, make_module(kEffectLevelFrag, sizeof kEffectLevelFrag), replace_all());
+    s.measure_around = make_pipeline(s, kLevelFormat, make_module(kEffectAroundFrag, sizeof kEffectAroundFrag), replace_all());
+    if (s.measure_level && s.measure_around) s.effects = make_pipeline(s, format, make_module(kEffectLimitFrag, sizeof kEffectLimitFrag), multiply_by_shader());
     return s.pipeline != VK_NULL_HANDLE;
 }
 
@@ -156,8 +172,8 @@ bool ensure_cut(State& s) {
     return !s.has_no_cut;
 }
 
-// Opens a pass over the whole scene, which is in the colour attachment layout
-void begin_scene_pass(Frame& f, VkImageView target, VkExtent3D size, VkPipeline pipeline) {
+// Opens a pass over the whole target, which is in the colour attachment layout
+void begin_full_pass(Frame& f, VkImageView target, VkExtent3D size, VkPipeline pipeline) {
     VkRenderingAttachmentInfo attachment = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     attachment.imageView = target;
     attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -197,27 +213,51 @@ bool ensure_scene_copy(Texture* scene, TrackedImage& copy, const char* name) {
     return tex_copy_source_ok(scene) && copy.ensure({size.width, size.height}, tex_vk_format(scene), VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, name);
 }
 
-// Multiplies the scene by what the pipeline's shader makes of the images (bindings 0, 1, ...)
-void draw_over_scene(Frame& f, const State& s, Texture* scene, VkPipeline pipeline, std::initializer_list<VkImageView> views, const EffectPush& push) {
-    const VkImageView target = tex_attachment_view(scene, 0, 0, 1, tex_vk_format(scene));
+// Draws what the pipeline's shader makes of the images (bindings 0, 1, ...; an empty view is a binding it doesn't read)
+void draw_full(Frame& f, const State& s, VkImageView target, VkExtent3D size, VkPipeline pipeline, std::initializer_list<VkImageView> views, const EffectPush& push) {
     if (!target) return;
-    VkDescriptorImageInfo images[4] = {};
-    VkWriteDescriptorSet writes[4] = {};
-    uint32_t count = 0;
+    VkDescriptorImageInfo images[kBindings] = {};
+    VkWriteDescriptorSet writes[kBindings] = {};
+    uint32_t binding = 0, count = 0;
     for (const VkImageView view : views) {
+        const uint32_t slot = binding++;
+        if (!view) continue;
         images[count] = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         writes[count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[count].dstBinding = count;
+        writes[count].dstBinding = slot;
         writes[count].descriptorCount = 1;
         writes[count].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         writes[count].pImageInfo = &images[count];
         ++count;
     }
-    begin_scene_pass(f, target, tex_image_extent(scene, 0), pipeline);
+    begin_full_pass(f, target, size, pipeline);
     vkCmdPushDescriptorSetKHR(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, 0, count, writes);
     vkCmdPushConstants(f.cb, s.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
     vkCmdDraw(f.cb, 3, 1, 0, 0);
     vkCmdEndRendering(f.cb);
+}
+
+void draw_over_scene(Frame& f, const State& s, Texture* scene, VkPipeline pipeline, std::initializer_list<VkImageView> views, const EffectPush& push) {
+    draw_full(f, s, tex_attachment_view(scene, 0, 0, 1, tex_vk_format(scene)), tex_image_extent(scene, 0), pipeline, views, push);
+}
+
+uint32_t count_blocks(uint32_t size, uint32_t block) { return (size + block - 1) / block; }
+
+// Leaves in s.around how bright the effects are around each place; returns the pixels in one of its blocks, 0: there is no image for it
+uint32_t measure_surroundings(Frame& f, State& s, VkExtent3D scene) {
+    const VkExtent3D fine = {count_blocks(scene.width, kLevelBlock), count_blocks(scene.height, kLevelBlock), 1};
+    const uint32_t block = std::max(1u, (fine.height + 16) / 32);   // about 32 blocks from top to bottom
+    const VkExtent3D coarse = {count_blocks(fine.width, block), count_blocks(fine.height, block), 1};
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const bool is_ready = s.level.ensure({fine.width, fine.height}, kLevelFormat, usage, "effect level") && s.around.ensure({coarse.width, coarse.height}, kLevelFormat, usage, "effects around");
+    if (!is_ready) return 0;
+    s.level.to(f.cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    draw_full(f, s, s.level.img.view, fine, s.measure_level, {s.copy.img.view, s.white.img.view, s.with_effects.img.view}, {});
+    s.level.to(f.cb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    s.around.to(f.cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    draw_full(f, s, s.around.img.view, coarse, s.measure_around, {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, s.level.img.view}, {0.0f, 0.0f, static_cast<int32_t>(block)});
+    s.around.to(f.cb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return block * kLevelBlock;
 }
 
 void start_frame_if_new(State& s) {
@@ -301,11 +341,14 @@ VkImageView effects_value_target(Frame& f, Texture* scene, bool& is_empty) {
 void effects_limit(Frame& f, Texture* scene, float strength) {
     State& s = st();
     s.stage = EffectStage::Limited;
-    if (strength == 1.0f && !s.has_values) return;
+    if (strength >= 1.0f && !s.has_values) return;
     copy_scene(f, scene, s.with_effects);
+    const uint32_t block = measure_surroundings(f, s, tex_image_extent(scene, 0));
+    if (!block) return;
     if (s.has_values) s.values.to(f.cb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const VkImageView values = s.has_values ? s.values.img.view : s.white.img.view;
-    draw_over_scene(f, s, scene, s.effects, {s.copy.img.view, s.white.img.view, s.with_effects.img.view, values}, {strength, s.has_values ? 1.0f : 0.0f});
+    draw_over_scene(f, s, scene, s.effects, {s.copy.img.view, s.white.img.view, s.with_effects.img.view, values, s.around.img.view},
+                    {strength, s.has_values ? 1.0f : 0.0f, static_cast<int32_t>(block)});
 }
 
 void cut_negative_light(Frame& f, Texture* scene) {
@@ -314,7 +357,7 @@ void cut_negative_light(Frame& f, Texture* scene) {
     tex_transition(scene, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     const VkImageView target = tex_attachment_view(scene, 0, 0, 1, VK_FORMAT_R16G16B16A16_SFLOAT);
     if (!target) return;
-    begin_scene_pass(f, target, tex_image_extent(scene, 0), s.cut);
+    begin_full_pass(f, target, tex_image_extent(scene, 0), s.cut);
     vkCmdDraw(f.cb, 3, 1, 0, 0);
     vkCmdEndRendering(f.cb);
 }

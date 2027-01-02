@@ -288,7 +288,7 @@ bool spirv_add_luminance_output(const std::vector<uint32_t>& in, uint32_t slot, 
                 shown = bound++;
                 result.insert(result.end(), {(5u << 16) | OpCompositeExtract, f32, alpha, written, 3u, (5u << 16) | OpFMul, f32, shown, luminance, alpha});
             }
-            result.insert(result.end(), {(7u << 16) | OpCompositeConstruct, vec4, value, shown, zero, zero, zero, (3u << 16) | OpStore, added, value});
+            result.insert(result.end(), {(7u << 16) | OpCompositeConstruct, vec4, value, shown, shown, zero, zero, (3u << 16) | OpStore, added, value});
         }
         result.insert(result.end(), begin, begin + static_cast<std::ptrdiff_t>(n.len));
     }

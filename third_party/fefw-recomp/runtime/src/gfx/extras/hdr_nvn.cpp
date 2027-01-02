@@ -101,15 +101,9 @@ struct EffectTuning {
     std::unordered_map<std::string, float> values = {
         {"4a30d79a9e81de43", 0.75f},   // explosions and other large effects, drawn at half the size and added here
         {"e387172bd2d03c0f", 0.75f},   // the same
-        {"3d91ed7e6331a564", 2.0f},    // sparks
-        {"54e455f858d81a27", 2.0f},    // sparks
-        {"1fd37227dc282e68", 2.0f},    // lightning
-        {"662231e4211c1bfe", 2.0f},    // thin beams
-        {"746dd0912771c335", 2.0f},    // the glow around them
-        {"1b7acbbf3a19e89a", 2.0f},    // edges of glowing blades
-        {"5ce52f940f4b6ed1", 2.0f},    // blades of light
-        {"f5977f52608afa14", 2.0f},    // blades of light, the core
-        {"d9a04e39a5e5c9ad", 2.0f},    // blades of light, the line in them
+        {"0337d3d783998f76", 1.0f},    // embers in the air
+        {"d15023abb53b97ad", 1.0f},    // the same
+        {"f04979d1b307bab6", 1.0f},    // the same
     };
 };
 
@@ -137,7 +131,7 @@ float hdr_effect_strength() { return effect_tuning().rule * static_cast<float>(s
 float hdr_effect_value(const std::string& hash) {
     const auto& values = effect_tuning().values;
     const auto found = values.find(hash);
-    return found == values.end() ? 1.0f : found->second;
+    return found == values.end() ? kNoEffectValue : found->second;
 }
 
 bool hdr_is_tonemap(const std::string& hash, const std::function<std::vector<uint32_t>()>& read_words) {
