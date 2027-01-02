@@ -1,5 +1,9 @@
 # Release notes
 
+## Next release
+
+- **Fewer freezes in cutscenes**: 244 missing effect and object pipelines were added to the shipped list, so they are built before the game starts and not in the middle of a scene. Run Set up again to get them.
+
 ## 0.0.5
 
 **Run Set up again after updating**: the game program changes. The launcher asks for it and blocks Play until it is done. Your saves, settings and the extracted game stay.
